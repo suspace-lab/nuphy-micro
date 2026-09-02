@@ -1,0 +1,69 @@
+# Enhanced V2 回归保护清单
+
+这份文档记录 Air60 V2 enhanced 链路中已经在实机上造成过故障、但很容易在重构时被当作“可以简化”的约束。修改相关代码前必须同时检查 App、HID 编码、固件队列和这里列出的测试。
+
+## 1. 协议与权威
+
+- App 的蓝牙生产链路只有 Agent Wire V2。HELLO capability 是握手和诊断证据，不是回退到 compact 或 legacy 的开关。
+- diagnostics-off 固件仍必须编译最小控制面：V2 HELLO、configuration receipt、snapshot receipt。关闭诊断只移除 capture、State/Render Proof、counter pages 和 fault injection。
+- `IOHIDDeviceSetReport` 成功只证明 macOS 接受写入，不代表固件已经提交。configuration 和 snapshot 必须由匹配的 `kind + CRC16 digest + strictly-newer UInt32 commitSequence` 证明。
+- 普通 delta 不逐帧等待 ACK；失败后由带证明的权威 snapshot 恢复。这是当前 V2 的明确边界，不得伪装成完整 sequence/ACK 协议。
+
+## 2. Codex Micro 全空窗口
+
+Codex Micro 在重建“任务—数字键”映射时可能发布一次六槽全部 `unassigned` 的有效快照。旧蓝牙模型没有物理槽释放语义；V2 中 `unassigned` 会立即清灯并放弃该键的长按接管，因此直接转发会表现为整排掉状态。
+
+App 必须遵守以下规则：
+
+- 前一份 live snapshot 至少有一个 assigned 槽，新的 live snapshot 六槽全空：保留前一份快照。
+- 部分槽变成 `unassigned`：立即接受，以便任务关闭或换位时清除旧位置。
+- replay 快照不使用这项过滤；replay 结束必须能够恢复真实 live 状态。
+- source 明确断开并回调 `nil`：立即 release，不能用全空保护阻止 fail-open。
+
+对应实现为 `codexMicroShouldPreserveAssignedSnapshot`，测试为 `codexMicroEmptyRemappingWindowPolicy`。删除保护前必须提供一个不会把重映射窗口当成 release 的新权威信号。
+
+## 3. Commit receipt 队列
+
+BLE 回传带宽低，固件只保留 bounded current + queued receipt，并允许较新值覆盖尚未发送的旧值。App 也必须按语义合并 pending proof：
+
+- 同类 configuration proof 只保留最新一个；snapshot proof 同理。
+- snapshot digest 包含协议版本、active-key count、features、brightness、selected、synced 和六槽状态。接受匹配 snapshot receipt 后，它所依赖的旧 configuration proof 也已被证明，必须一并移除。
+- 不执行上述合并会出现“快照已成功显示，数秒后旧 proof 超时”，继而错误触发 HELLO/config/snapshot recovery 和 450 ms LONG WAKE。
+- RELEASE、TTL expiry、断连和传输失败必须清理旧 proof；普通 Agent Key、ACK、电量和 heartbeat 不得静默丢掉正在发送的 receipt。
+
+对应测试包括 `v2SnapshotReceiptSubsumesConfiguration`、commit sequence wrap-safe 测试，以及固件 diagnostics/control 的 heartbeat、ACK、battery 干扰测试。
+
+## 4. 长按聚焦
+
+- 受控数字键在 500 ms 阈值前不得产生普通数字 key-down；提前松开只发送一次普通 tap。
+- Agent Key 是交互输入，优先级高于 HELLO、receipt、ACK、电量和诊断页。固件可以中断低优先级帧，但必须把未完成的 HELLO/receipt 意图恢复到 pending 槽，随后继续发送。
+- BLE 报告交错可能制造一次短暂 release 后再次出现同一 usage。App 对同槽 400 ms 内第二个 rising edge 去重，避免一次长按先 focus、随后又 toggle away。
+- 400 ms 去重窗口必须小于 500 ms 固件长按阈值；输入 monitor 重建时必须清空 pressed set 和 debounce history。
+
+对应实现为固件 `queue_ble_agent_key`、App `BluetoothAgentKeyDebouncer`，测试为 `Bluetooth Agent Key duplicate edges are suppressed within one long press` 和固件输入状态机测试。
+
+## 5. 亮度与接管范围
+
+- 蓝牙 V2 使用用户持久亮度，不能直接采用 Codex 短暂 auto-dim 的 0%，否则六个受控键会看似掉状态。
+- USB 在存在可见任务时对 0% 做可见性保护；没有活动任务时允许真实 0%。这两个 transport 的入口刻意不同，不能为了“统一逻辑”直接合并。
+- `unassigned` 表示物理槽不受控，恢复原厂输入和灯效；`idle` 表示槽仍受控但当前空闲。两者不可合并。
+- 任务 complete/error 是持久状态，直到状态变更、任务换位、明确 release、断连或 TTL expiry；不能恢复为一秒钟事件灯效。
+
+## 6. Heartbeat、恢复和轮询
+
+- heartbeat supervisor 是可重启的单实例长生命周期任务。状态更新不能反复 cancel 它，否则会饿死 heartbeat 并导致固件 TTL fail-open。
+- v2 heartbeat 为 3 秒，固件 fast-poll TTL 为 6 秒，host warm confidence 为 5 秒。成功 V2 流量续 warm，健康 heartbeat 不应每轮触发 450 ms LONG WAKE。
+- 只有 proof timeout、真实传输失败、重连或唤醒后的失效状态才重播 HELLO/config/snapshot。健康周期不能主动重复 recovery。
+- HID recovering 是可恢复中间态，不等于用户禁用或 source 断开；supervisor 必须存活并等待 ready 回放。
+
+## 7. 最低回归验证
+
+相关改动至少执行：
+
+```bash
+swift test
+./firmware/air60-v2-enhanced/test.sh
+git diff --check
+```
+
+涉及固件队列、输入或 build-time diagnostics 时，必须同时构建 diagnostics-off/on 两份固件。实机检查至少覆盖：启动接管、持续 60 秒不掉状态、complete 后换位、部分槽清除、全空重映射窗口、连续两次长按聚焦、诊断帧/电量/heartbeat 干扰下的长按延迟、App 退出和 TTL fail-open。

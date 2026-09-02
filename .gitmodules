@@ -1,0 +1,3 @@
+[submodule "firmware/upstream/qmk_firmware"]
+	path = firmware/upstream/qmk_firmware
+	url = https://github.com/nuphy-src/qmk_firmware.git

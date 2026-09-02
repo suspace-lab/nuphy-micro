@@ -1,0 +1,112 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="tile" x1="142" y1="86" x2="874" y2="940" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#08111F"/>
+      <stop offset="0.52" stop-color="#10213B"/>
+      <stop offset="1" stop-color="#123F7D"/>
+    </linearGradient>
+    <linearGradient id="tile-edge" x1="160" y1="96" x2="856" y2="930" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="0.52" stop-color="#7DD3FC" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0.20"/>
+    </linearGradient>
+    <linearGradient id="deck" x1="206" y1="276" x2="814" y2="748" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F8FBFF"/>
+      <stop offset="0.58" stop-color="#DCEBFA"/>
+      <stop offset="1" stop-color="#B9D5EE"/>
+    </linearGradient>
+    <linearGradient id="deck-edge" x1="512" y1="650" x2="512" y2="752" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A9C9E5"/>
+      <stop offset="1" stop-color="#6E9FC8"/>
+    </linearGradient>
+    <linearGradient id="key" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#D9E9F7"/>
+    </linearGradient>
+    <linearGradient id="light-strip" x1="252" y1="0" x2="772" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#67E8F9"/>
+      <stop offset="0.34" stop-color="#38BDF8"/>
+      <stop offset="0.68" stop-color="#818CF8"/>
+      <stop offset="1" stop-color="#C084FC"/>
+    </linearGradient>
+    <radialGradient id="ambient" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(512 592) rotate(90) scale(360 430)">
+      <stop stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="tile-shadow" x="14" y="18" width="996" height="1014" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#020617" flood-opacity="0.45"/>
+    </filter>
+    <filter id="keyboard-shadow" x="114" y="246" width="796" height="554" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="24" stdDeviation="24" flood-color="#020617" flood-opacity="0.48"/>
+    </filter>
+    <filter id="key-glow" x="-70%" y="-70%" width="240%" height="240%">
+      <feGaussianBlur stdDeviation="18" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="strip-glow" x="-20%" y="-500%" width="140%" height="1100%">
+      <feGaussianBlur stdDeviation="14" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect x="64" y="64" width="896" height="896" rx="210" fill="url(#tile)" filter="url(#tile-shadow)"/>
+  <rect x="65" y="65" width="894" height="894" rx="209" stroke="url(#tile-edge)" stroke-width="2"/>
+  <ellipse cx="512" cy="592" rx="430" ry="360" fill="url(#ambient)"/>
+
+  <g filter="url(#keyboard-shadow)">
+    <rect x="154" y="310" width="716" height="440" rx="74" fill="url(#deck-edge)"/>
+    <rect x="154" y="286" width="716" height="438" rx="74" fill="url(#deck)"/>
+    <rect x="166" y="298" width="692" height="414" rx="62" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="4"/>
+    <path d="M190 655H834" stroke="#6E9FC8" stroke-opacity="0.54" stroke-width="3" stroke-linecap="round"/>
+  </g>
+
+  <!-- Six persistent Agent slots: the product's distinctive number-key surface. -->
+  <g filter="url(#key-glow)">
+    <rect x="204" y="336" width="86" height="86" rx="20" fill="#67E8F9" fill-opacity="0.34"/>
+    <rect x="310" y="336" width="86" height="86" rx="20" fill="#38BDF8" fill-opacity="0.32"/>
+    <rect x="416" y="336" width="86" height="86" rx="20" fill="#60A5FA" fill-opacity="0.32"/>
+    <rect x="522" y="336" width="86" height="86" rx="20" fill="#818CF8" fill-opacity="0.32"/>
+    <rect x="628" y="336" width="86" height="86" rx="20" fill="#A78BFA" fill-opacity="0.32"/>
+    <rect x="734" y="336" width="86" height="86" rx="20" fill="#C084FC" fill-opacity="0.32"/>
+  </g>
+  <g stroke-width="3">
+    <rect x="204" y="336" width="86" height="86" rx="20" fill="url(#key)" stroke="#22D3EE"/>
+    <rect x="310" y="336" width="86" height="86" rx="20" fill="url(#key)" stroke="#38BDF8"/>
+    <rect x="416" y="336" width="86" height="86" rx="20" fill="url(#key)" stroke="#60A5FA"/>
+    <rect x="522" y="336" width="86" height="86" rx="20" fill="url(#key)" stroke="#818CF8"/>
+    <rect x="628" y="336" width="86" height="86" rx="20" fill="url(#key)" stroke="#A78BFA"/>
+    <rect x="734" y="336" width="86" height="86" rx="20" fill="url(#key)" stroke="#C084FC"/>
+  </g>
+  <g>
+    <circle cx="247" cy="379" r="12" fill="#22D3EE"/>
+    <circle cx="353" cy="379" r="12" fill="#38BDF8"/>
+    <circle cx="459" cy="379" r="12" fill="#60A5FA"/>
+    <circle cx="565" cy="379" r="12" fill="#818CF8"/>
+    <circle cx="671" cy="379" r="12" fill="#A78BFA"/>
+    <circle cx="777" cy="379" r="12" fill="#C084FC"/>
+  </g>
+
+  <!-- Quiet keyboard geometry keeps the six lit slots visually dominant. -->
+  <g fill="url(#key)" stroke="#7799B6" stroke-width="3">
+    <rect x="204" y="446" width="118" height="76" rx="18"/>
+    <rect x="338" y="446" width="86" height="76" rx="18"/>
+    <rect x="440" y="446" width="86" height="76" rx="18"/>
+    <rect x="542" y="446" width="86" height="76" rx="18"/>
+    <rect x="644" y="446" width="176" height="76" rx="18"/>
+    <rect x="204" y="542" width="150" height="76" rx="18"/>
+    <rect x="370" y="542" width="86" height="76" rx="18"/>
+    <rect x="472" y="542" width="246" height="76" rx="18"/>
+    <rect x="734" y="542" width="86" height="76" rx="18"/>
+  </g>
+
+  <rect x="250" y="674" width="524" height="14" rx="7" fill="#0C1C30" fill-opacity="0.42"/>
+  <rect x="250" y="674" width="524" height="14" rx="7" fill="url(#light-strip)" filter="url(#strip-glow)"/>
+  <circle cx="250" cy="681" r="8" fill="#CFFAFE"/>
+  <circle cx="774" cy="681" r="8" fill="#E9D5FF"/>
+</svg>

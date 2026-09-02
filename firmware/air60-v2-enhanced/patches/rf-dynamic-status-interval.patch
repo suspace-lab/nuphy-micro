@@ -1,0 +1,47 @@
+diff --git a/keyboards/nuphy/air60_v2/ansi/rf.c b/keyboards/nuphy/air60_v2/ansi/rf.c
+index 1f21e5c..c5bc706 100644
+--- a/keyboards/nuphy/air60_v2/ansi/rf.c
++++ b/keyboards/nuphy/air60_v2/ansi/rf.c
+@@ -54,6 +54,20 @@ extern uint16_t        no_act_time;
+ extern bool            f_send_channel;
+ extern bool            f_dial_sw_init_ok;
+
++static volatile uint8_t nuphybar_rf_led_raw_value;
++
++__attribute__((weak)) uint16_t nuphybar_rf_status_interval(void) {
++    return 200;
++}
++
++__attribute__((weak)) void nuphybar_rf_led_observed(uint8_t raw) {
++    (void)raw;
++}
++
++uint8_t nuphybar_rf_led_raw(void) {
++    return nuphybar_rf_led_raw_value;
++}
++
+ // void WWDG_Feed(void);
+
+ // void DelayMs(uint32_t count)
+@@ -268,8 +282,10 @@ void RF_Protocol_Receive(void) {
+
+                     dev_info.rf_state = Usart_Mgr.RXDBuf[5];
+
+-                    if ((dev_info.rf_state == RF_CONNECT) && ((Usart_Mgr.RXDBuf[6] & 0xf8) == 0)) {
+-                        dev_info.rf_led = Usart_Mgr.RXDBuf[6];
++                    if (dev_info.rf_state == RF_CONNECT) {
++                        nuphybar_rf_led_raw_value = Usart_Mgr.RXDBuf[6];
++                        dev_info.rf_led = nuphybar_rf_led_raw_value & 0x07u;
++                        nuphybar_rf_led_observed(nuphybar_rf_led_raw_value);
+                     }
+
+                     dev_info.rf_charge = Usart_Mgr.RXDBuf[7];
+@@ -486,7 +502,7 @@ void dev_sts_sync(void) {
+     static uint32_t interval_timer  = 0;
+     static uint8_t  link_state_temp = RF_DISCONNECT;
+
+-    if (timer_elapsed32(interval_timer) < 200)
++    if (timer_elapsed32(interval_timer) < nuphybar_rf_status_interval())
+         return;
+     else
+         interval_timer = timer_read32();
