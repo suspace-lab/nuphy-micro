@@ -1,3 +1,4 @@
+import AgentLightCore
 import Foundation
 
 /// Encodes compact Bluetooth lighting frames over the Num Lock and Scroll Lock
@@ -66,7 +67,9 @@ public enum BluetoothAgentKeyUsage {
 
     public static func slots(in report: [UInt8]) -> Set<Int> {
         Set(report.compactMap { usage in
-            guard (base...(base + 5)).contains(usage) else { return nil }
+            guard (base...(base + UInt8(PhysicalAgentKeySnapshot.keyCount - 1))).contains(usage) else {
+                return nil
+            }
             return Int(usage - base)
         })
     }
@@ -110,7 +113,7 @@ struct BluetoothAgentKeyDebouncer: Sendable {
     static let duplicateWindow: TimeInterval = 0.400
     private var lastAcceptedAt = [TimeInterval](
         repeating: -.infinity,
-        count: 6
+        count: PhysicalAgentKeySnapshot.keyCount
     )
 
     mutating func shouldAccept(slot: Int, at timestamp: TimeInterval) -> Bool {

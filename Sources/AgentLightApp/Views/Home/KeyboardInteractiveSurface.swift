@@ -11,10 +11,10 @@ struct KeyboardInteractiveSurface: View {
     @State private var homeShiftProgress = 0.0
     @State private var interactionsEnabled = false
     @State private var selectionStartedAt = Date()
-    @State private var taskIDsByKey: [Int: String] = [:]
     var agentKeysFocused: Bool
     var snapshot: CodexMicroSnapshot?
     var agentTasks: [CanonicalAgentTask]
+    var taskIDsByKey: [Int: String]
     var lightingEnabled: Bool
     var activeKeyCount: Int
     var brightnessPercent: Int
@@ -24,6 +24,7 @@ struct KeyboardInteractiveSurface: View {
         agentKeysFocused: Bool,
         snapshot: CodexMicroSnapshot?,
         agentTasks: [CanonicalAgentTask],
+        taskIDsByKey: [Int: String],
         lightingEnabled: Bool,
         activeKeyCount: Int,
         brightnessPercent: Int
@@ -32,6 +33,7 @@ struct KeyboardInteractiveSurface: View {
         self.agentKeysFocused = agentKeysFocused
         self.snapshot = snapshot
         self.agentTasks = agentTasks
+        self.taskIDsByKey = taskIDsByKey
         self.lightingEnabled = lightingEnabled
         self.activeKeyCount = activeKeyCount
         self.brightnessPercent = brightnessPercent
@@ -100,8 +102,10 @@ struct KeyboardInteractiveSurface: View {
                 )
                 .allowsHitTesting(false)
 
-                ForEach(KeyboardNumberKey.all) { key in
-                    keyHotspot(key, imageRect: transformedRect)
+                if agentKeysFocused {
+                    ForEach(KeyboardNumberKey.all) { key in
+                        keyHotspot(key, imageRect: transformedRect)
+                    }
                 }
             }
             .clipped()
@@ -109,13 +113,11 @@ struct KeyboardInteractiveSurface: View {
         .background(artworkBackground)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("键盘数字键绑定")
+        .accessibilityHidden(!agentKeysFocused)
+        .allowsHitTesting(agentKeysFocused)
         .onChange(of: snapshot?.selectedSlot) {
             selectionStartedAt = Date()
         }
-        .onAppear { rebuildTaskLayout() }
-        .onChange(of: agentTasks) { rebuildTaskLayout() }
-        .onChange(of: bindingStore.bindings) { rebuildTaskLayout() }
-        .onChange(of: bindingStore.takenOverKeys) { rebuildTaskLayout() }
         .task(id: agentKeysFocused) {
             interactionsEnabled = false
             if reduceMotion {
@@ -255,15 +257,6 @@ struct KeyboardInteractiveSurface: View {
         // its own layout container to the full proposal, so modifiers placed
         // after it overlap across all ten keys and the last key (0) wins.
         .position(x: rect.midX, y: rect.midY)
-    }
-
-    private func rebuildTaskLayout() {
-        taskIDsByKey = AgentKeysTaskLayout.allocate(
-            tasks: agentTasks,
-            bindings: bindingStore.bindings,
-            takenOverKeys: bindingStore.takenOverKeys,
-            previous: taskIDsByKey
-        )
     }
 
     private func task(for key: Int) -> CanonicalAgentTask? {

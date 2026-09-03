@@ -31,6 +31,19 @@ public enum UnifiedAgentState: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public extension UnifiedAgentState {
+    var codexMicroSlotState: CodexMicroSlotState {
+        switch self {
+        case .unassigned: .unassigned
+        case .idle: .idle
+        case .thinking: .thinking
+        case .complete: .complete
+        case .requiresInput: .requiresInput
+        case .error: .error
+        }
+    }
+}
+
 public struct AgentProviderID: RawRepresentable, Codable, Hashable, Sendable,
     ExpressibleByStringLiteral {
     public let rawValue: String
@@ -192,6 +205,7 @@ public struct SlotAllocationRule: Codable, Equatable, Sendable {
 
 public struct SlotAllocationConfiguration: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 1
+    public static let maximumKeyCount = 10
 
     public var schemaVersion: Int
     public var mode: SlotAllocationMode
@@ -208,7 +222,7 @@ public struct SlotAllocationConfiguration: Codable, Equatable, Sendable {
     ) {
         self.schemaVersion = schemaVersion
         self.mode = mode
-        self.activeKeyCount = min(CodexMicroSnapshot.slotCount, max(1, activeKeyCount))
+        self.activeKeyCount = min(Self.maximumKeyCount, max(1, activeKeyCount))
         self.partitions = partitions
         self.fixed = fixed
     }
@@ -238,7 +252,7 @@ public struct SlotAllocationResult: Codable, Equatable, Sendable {
     public var assigned: [SlotAssignment] { slots.compactMap { $0 } }
 }
 
-/// Deterministic, sticky six-key allocator. It is deliberately independent of
+/// Deterministic, sticky physical-key allocator. It is deliberately independent of
 /// transport and does not send intermediate frames; callers publish one final
 /// snapshot after an allocation decision.
 public struct SlotAllocationEngine: Sendable {
@@ -252,8 +266,11 @@ public struct SlotAllocationEngine: Sendable {
         sessions: [UnifiedAgentSession],
         previous: SlotAllocationResult? = nil
     ) -> SlotAllocationResult {
-        let keyCount = min(CodexMicroSnapshot.slotCount, max(1, configuration.activeKeyCount))
-        var slots = Array<SlotAssignment?>(repeating: nil, count: CodexMicroSnapshot.slotCount)
+        let keyCount = min(
+            SlotAllocationConfiguration.maximumKeyCount,
+            max(1, configuration.activeKeyCount)
+        )
+        var slots = Array<SlotAssignment?>(repeating: nil, count: keyCount)
         let unique = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let candidates = unique.values.filter { $0.state != .unassigned }
 
@@ -295,12 +312,17 @@ public struct SlotAllocationEngine: Sendable {
             usedKeys.insert(key)
         }
 
-        // Codex Micro's slot is both a stable physical position and its
-        // reverse-control address. Preserve it before applying general rules;
-        // other providers may use only the keys that are actually vacant.
-        for session in ordered where session.source == AgentObservationSource.codexMicro.rawValue {
-            if let key = session.sourceSlot, availableKeys.contains(key) {
-                assign(session, to: key)
+        // Preserve Codex Micro's native slot position only for the legacy
+        // unconfigured shared layout. A configured ten-key layout supplies
+        // explicit source-slot rules so native slots can move to any physical
+        // key without claiming a key reserved for another provider.
+        if configuration.mode == .shared,
+           configuration.partitions.isEmpty,
+           configuration.fixed.isEmpty {
+            for session in ordered where session.source == AgentObservationSource.codexMicro.rawValue {
+                if let key = session.sourceSlot, availableKeys.contains(key) {
+                    assign(session, to: key)
+                }
             }
         }
 

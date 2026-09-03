@@ -13,6 +13,7 @@ struct KeyboardHomeView: View {
     @State private var destination: HomeDestination?
     @State private var introStarted = false
     @State private var bindingStore = KeyboardBindingStore()
+    @State private var agentKeysTab = AgentKeysTab.keys
 
     init(model: AppModel) {
         self.model = model
@@ -33,9 +34,10 @@ struct KeyboardHomeView: View {
             if mainInterfacePresented {
                 KeyboardInteractiveSurface(
                     bindingStore: bindingStore,
-                    agentKeysFocused: destination == .agentKeys,
+                    agentKeysFocused: destination == .agentKeys && agentKeysTab == .keys,
                     snapshot: model.codexMicroSnapshot,
                     agentTasks: model.agentTasks,
+                    taskIDsByKey: model.agentKeyTaskIDsByKey,
                     lightingEnabled: model.enhancedKeyboardEnabled && model.enhancedSlotLightsEnabled,
                     activeKeyCount: model.enhancedActiveKeyCount,
                     brightnessPercent: model.enhancedBrightnessPercent
@@ -61,8 +63,12 @@ struct KeyboardHomeView: View {
         .task {
             guard !introStarted else { return }
             introStarted = true
+            model.setAgentKeyBindings(bindingStore.bindings)
             await Task.yield()
             beginIntro()
+        }
+        .onChange(of: bindingStore.bindings) {
+            model.setAgentKeyBindings(bindingStore.bindings)
         }
     }
 
@@ -105,7 +111,7 @@ struct KeyboardHomeView: View {
 
             switch destination {
             case .agentKeys:
-                AgentKeysView(model: model, bindingStore: bindingStore)
+                AgentKeysView(model: model, bindingStore: bindingStore, tab: $agentKeysTab)
             case .viaSettings:
                 ComingSoonPanel(
                     title: "VIA Settings",

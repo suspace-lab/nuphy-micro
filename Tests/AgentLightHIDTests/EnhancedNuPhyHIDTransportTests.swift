@@ -3,6 +3,28 @@ import IOKit.hid
 import Testing
 @testable import AgentLightHID
 
+@Test("enhanced HID codec wraps a complete ten-key Lighting v3 packet")
+func enhancedHIDWrapsLightingV3() throws {
+    let snapshot = try PhysicalAgentKeySnapshot(
+        generation: 91,
+        managedMask: 0x03FF,
+        states: [
+            .thinking, .idle, .complete, .requiresInput, .error,
+            .idle, .thinking, .complete, .requiresInput, .error,
+        ],
+        selectedKey: 6
+    )
+    let packet = try LightingPacketV3.snapshot(
+        snapshot,
+        features: [.slotLights, .statusBar, .taskSwitching]
+    )
+    let report = EnhancedHIDFrameCodec.lighting(packet)
+
+    #expect(report.count == EnhancedHIDFrameCodec.reportSize)
+    #expect(Array(report[3..<(3 + LightingPacketV3.byteCount)]) == packet.encode())
+    #expect(try LightingPacketV3.decode(Array(report[3..<23])) == packet)
+}
+
 @Test("enhanced HID matching is limited to the Air60 V2 Raw HID interface")
 func enhancedHIDMatching() {
     let matching = EnhancedNuPhyHIDTransport.deviceMatchingProperties

@@ -8,8 +8,8 @@ import UniformTypeIdentifiers
 struct AgentKeysView: View {
     @Bindable var model: AppModel
     @Bindable var bindingStore: KeyboardBindingStore
+    @Binding var tab: AgentKeysTab
 
-    @State private var tab = AgentKeysTab.keys
     @State private var sourceDropTargetID: String?
     @State private var sourceBeingDragged: MonitoringSourcePriorityItem?
     @State private var nativeHooksExpanded = false
@@ -41,9 +41,9 @@ struct AgentKeysView: View {
                 Text("Choose an Agent, then click one or more keys")
                     .font(.system(size: 10.5)).foregroundStyle(.secondary)
             }
-            Label(keyboardStatusText, systemImage: model.isConnected ? "keyboard.fill" : "keyboard")
+            Label(model.agentKeySyncText, systemImage: syncStatusSymbol)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(model.isConnected ? Color.green : Color.secondary)
+                .foregroundStyle(syncStatusColor)
         }
         .padding(.horizontal, 13)
         .frame(height: 43)
@@ -83,6 +83,15 @@ struct AgentKeysView: View {
                                 ? nil : assignment
                         }
                     }
+            }
+            if bindingStore.canUndo {
+                Button("Undo") { bindingStore.undo() }
+                    .controlSize(.small)
+            }
+            if model.agentKeyOverflowCount > 0 {
+                Text("\(model.agentKeyOverflowCount) more tasks")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.orange)
             }
             Spacer()
         }
@@ -349,13 +358,20 @@ struct AgentKeysView: View {
         providers.count == 2 ? "ACTIVE · BOTH" : "ACTIVE · \(providers[0].displayName.uppercased())"
     }
 
-    private var keyboardStatusText: String {
-        if !model.isConnected { return "Keyboard disconnected" }
-        return switch model.enhancedKeyboardStatus {
-        case .syncing, .probing: "Keyboard syncing"
-        case .failed, .incompatible: "Keyboard needs attention"
-        default: "Keyboard connected"
+    private var syncStatusSymbol: String {
+        if !model.isConnected { return "keyboard" }
+        if model.agentKeySyncText.contains("supports") || model.agentKeySyncText.contains("failed") {
+            return "exclamationmark.triangle.fill"
         }
+        return model.enhancedKeyboardStatus == .active ? "checkmark.circle.fill" : "keyboard.fill"
+    }
+
+    private var syncStatusColor: Color {
+        if !model.isConnected { return .secondary }
+        if model.agentKeySyncText.contains("supports") || model.agentKeySyncText.contains("failed") {
+            return .orange
+        }
+        return model.enhancedKeyboardStatus == .active ? .green : .secondary
     }
 
     private func sourceStatus(source: AgentObservationSource, lastEvent: Date?) -> String {
@@ -399,7 +415,7 @@ struct AgentKeysView: View {
 
 }
 
-private enum AgentKeysTab: String, CaseIterable, Identifiable {
+enum AgentKeysTab: String, CaseIterable, Identifiable {
     case keys
     case source
     var id: Self { self }

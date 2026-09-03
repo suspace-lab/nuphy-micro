@@ -1,6 +1,12 @@
 import Testing
 @testable import AgentLightHID
 
+@Test("Bluetooth Agent Key decoding covers the complete number row")
+func bluetoothAgentKeyDecodesTenSlots() {
+    let usages = (0..<10).map { BluetoothAgentKeyUsage.base + UInt8($0) }
+    #expect(BluetoothAgentKeyUsage.slots(in: usages) == Set(0..<10))
+}
+
 @Test("firmware Agent-state diagnostic usages decode all internal states")
 func agentStateDiagnosticUsages() {
     for code in UInt8(0)...7 {
@@ -60,10 +66,12 @@ func bluetoothAgentKeyDuplicateDebounce() {
     let duplicate = debouncer.shouldAccept(slot: 0, at: 10.089)
     let otherSlot = debouncer.shouldAccept(slot: 1, at: 10.100)
     let later = debouncer.shouldAccept(slot: 0, at: 10.500)
-    let invalid = debouncer.shouldAccept(slot: 6, at: 11.000)
+    let tenthSlot = debouncer.shouldAccept(slot: 9, at: 10.100)
+    let invalid = debouncer.shouldAccept(slot: 10, at: 11.000)
     #expect(first)
     #expect(!duplicate)
     #expect(otherSlot)
+    #expect(tenthSlot)
     #expect(later)
     #expect(!invalid)
 }

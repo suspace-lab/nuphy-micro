@@ -25,6 +25,18 @@ cc \
   -Werror \
   -I "$ROOT_DIR/src" \
   "$ROOT_DIR/src/nuphybar_protocol.c" \
+  "$ROOT_DIR/src/nuphybar_protocol_v3.c" \
+  "$ROOT_DIR/tests/test_protocol_v3.c" \
+  -o "$BUILD_DIR/test_protocol_v3"
+"$BUILD_DIR/test_protocol_v3"
+
+cc \
+  -std=c11 \
+  -Wall \
+  -Wextra \
+  -Werror \
+  -I "$ROOT_DIR/src" \
+  "$ROOT_DIR/src/nuphybar_protocol.c" \
   "$ROOT_DIR/src/agent_light_transport.c" \
   "$ROOT_DIR/src/agent_light_diagnostics.c" \
   "$ROOT_DIR/tests/test_diagnostics.c" \

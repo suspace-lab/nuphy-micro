@@ -80,6 +80,17 @@ public enum EnhancedHIDFrameCodec {
         return report
     }
 
+    /// Lighting v3 keeps the same VIA custom channel and fits its complete
+    /// ten-key packet inside the existing 32-byte Raw HID report.
+    public static func lighting(_ packet: LightingPacketV3) -> [UInt8] {
+        var report = Array(repeating: UInt8(0), count: reportSize)
+        report[0] = viaSetValue
+        report[1] = customChannel
+        report[2] = lightingValue
+        report.replaceSubrange(3..<(3 + LightingPacketV3.byteCount), with: packet.encode())
+        return report
+    }
+
     public static func diagnosticRequest(_ request: EnhancedDiagnosticRequest) -> [UInt8] {
         var report = Array(repeating: UInt8(0), count: reportSize)
         report[0] = viaSetValue
@@ -135,10 +146,13 @@ public enum EnhancedHIDFrameCodec {
             }
             return .acknowledgment(packet, battery: battery)
         }
+        let agentKeyLimit: UInt8 = report[1] == LightingPacketV3.version
+            ? UInt8(PhysicalAgentKeySnapshot.keyCount)
+            : UInt8(CodexMicroSnapshot.slotCount)
         if report[0] == eventMagic,
-           report[1] == LightingPacketV2.version,
+           report[1] == LightingPacketV2.version || report[1] == LightingPacketV3.version,
            report[2] == 1,
-           report[3] < UInt8(CodexMicroSnapshot.slotCount),
+           report[3] < agentKeyLimit,
            report[31] == LightingPacketV2.checksum(report.prefix(31)) {
             let generation = UInt32(report[4])
                 | UInt32(report[5]) << 8

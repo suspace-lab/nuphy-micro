@@ -424,6 +424,13 @@ final class AppModel {
     var codexMicroReplayAvailable = false
     var codexMicroReplayRecording = false
     var agentTasks: [CanonicalAgentTask] = []
+    var physicalAgentKeySnapshot: PhysicalAgentKeySnapshot?
+    var agentKeyTaskIDsByKey: [Int: String] = [:]
+    var agentKeyOverflowCount = 0
+    var agentKeyManagedCount = PhysicalAgentKeySnapshot.keyCount
+    /// Until Lighting v3 negotiation lands, both reliable enhanced transports
+    /// can commit only the first six physical number keys.
+    var agentKeySupportedCount = CodexMicroSnapshot.slotCount
     var activeMonitoringSources: [AgentProviderID: AgentObservationSource] = [
         .codex: .codexMicro,
         .claudeCode: .nativeHooks,
@@ -539,9 +546,13 @@ final class AppModel {
     @ObservationIgnored private var lastAgentWireMetadata: AgentWireMetadata?
     @ObservationIgnored private var agentAggregator = AgentStateAggregator()
     @ObservationIgnored private var agentAllocation = SlotAllocationResult(
-        slots: Array(repeating: nil, count: CodexMicroSnapshot.slotCount),
+        slots: Array(repeating: nil, count: PhysicalAgentKeySnapshot.keyCount),
         overflowCount: 0
     )
+    @ObservationIgnored private var agentKeyProviders: [Int: AgentProviderID] =
+        Dictionary(uniqueKeysWithValues: (0..<PhysicalAgentKeySnapshot.keyCount).map {
+            ($0, $0 < CodexMicroSnapshot.slotCount ? .codex : .claudeCode)
+        })
     @ObservationIgnored private var canonicalAgentSnapshot: CodexMicroSnapshot?
     @ObservationIgnored private var systemWakeMonitor: SystemWakeMonitor?
     @ObservationIgnored private var isDeliveryReady = false
@@ -965,6 +976,34 @@ final class AppModel {
         sendEnhancedSnapshotIfPossible()
     }
 
+    func setAgentKeyBindings(_ bindings: [Int: KeyboardKeyBinding]) {
+        let providers = bindings.reduce(into: [Int: AgentProviderID]()) { result, item in
+            let physicalKey = item.key - 1
+            guard (0..<PhysicalAgentKeySnapshot.keyCount).contains(physicalKey),
+                  let provider = item.value.provider.providerID else { return }
+            result[physicalKey] = provider
+        }
+        guard providers != agentKeyProviders else { return }
+        agentKeyProviders = providers
+        agentKeyManagedCount = providers.count
+        rebuildCanonicalAgentSnapshot()
+    }
+
+    var agentKeySyncText: String {
+        guard isConnected else { return "Keyboard disconnected" }
+        guard enhancedKeyboardEnabled else { return "App preview · enhancement off" }
+        if agentKeyProviders.keys.contains(where: { $0 >= agentKeySupportedCount }) {
+            return "Firmware supports \(agentKeySupportedCount) of 10 keys"
+        }
+        return switch enhancedKeyboardStatus {
+        case .active: "\(agentKeyManagedCount) keys synced"
+        case .syncing, .probing: "Changes pending"
+        case .failed: "Sync failed"
+        case .incompatible: "Firmware incompatible"
+        case .ready, .unavailable: "Keyboard connected"
+        }
+    }
+
     func setEnhancedBrightnessPercent(_ percent: Int) {
         enhancedBrightnessPercent = min(100, max(0, percent))
         brightnessControl.setUserPercent(enhancedBrightnessPercent)
@@ -1124,26 +1163,43 @@ final class AppModel {
         let previous = canonicalAgentSnapshot
         let previousTasks = agentTasks
         agentTasks = agentAggregator.tasks(now: now)
-        agentAllocation = SlotAllocationEngine().allocate(
+        agentAllocation = SlotAllocationEngine(
+            configuration: agentKeyAllocationConfiguration
+        ).allocate(
             sessions: agentTasks.map(\.unifiedSession),
             previous: agentAllocation
         )
-        guard !agentAllocation.assigned.isEmpty,
-              let projected = try? agentAllocation.codexMicroSnapshot(generation: 0) else {
-            canonicalAgentSnapshot = nil
-            if previous != nil { clearEnhancedLightingIfNeeded() }
-            return
-        }
-        let selectedKey = codexMicroSnapshot?.selectedSlot.flatMap { selectedSourceSlot in
+        agentKeyTaskIDsByKey = Dictionary(uniqueKeysWithValues: agentAllocation.assigned.map {
+            ($0.key + 1, $0.session.id.rawValue)
+        })
+        agentKeyOverflowCount = agentAllocation.overflowCount
+        let selectedPhysicalKey = codexMicroSnapshot?.selectedSlot.flatMap { selectedSourceSlot in
             agentAllocation.assigned.first {
                 $0.session.source == AgentObservationSource.codexMicro.rawValue
                     && $0.session.sourceSlot == selectedSourceSlot
             }?.key
         }
+        physicalAgentKeySnapshot = try? agentAllocation.physicalAgentKeySnapshot(
+            generation: 0,
+            managedKeys: Set(agentKeyProviders.keys),
+            selectedKey: selectedPhysicalKey
+        )
+
+        guard !agentAllocation.assigned.isEmpty else {
+            canonicalAgentSnapshot = nil
+            if previous != nil { clearEnhancedLightingIfNeeded() }
+            return
+        }
+        let legacySlots = (0..<CodexMicroSnapshot.slotCount).map { key -> CodexMicroSlotState in
+            guard let assignment = agentAllocation.slots[key] else { return .unassigned }
+            return assignment.session.state.codexMicroSlotState
+        }
         canonicalAgentSnapshot = try? CodexMicroSnapshot(
-            generation: projected.generation,
-            slots: projected.slots,
-            selectedSlot: selectedKey
+            generation: 0,
+            slots: legacySlots,
+            selectedSlot: selectedPhysicalKey.flatMap {
+                $0 < CodexMicroSnapshot.slotCount && legacySlots[$0] != .unassigned ? $0 : nil
+            }
         )
         if agentDebugEnabled, previousTasks != agentTasks {
             let summary = agentTasks.map {
@@ -1157,6 +1213,30 @@ final class AppModel {
             hidLogger.debug("[bluetooth] canonical state changed [\(states, privacy: .public)]")
         }
         if canonicalAgentSnapshot != previous { sendEnhancedSnapshotIfPossible() }
+    }
+
+    private var agentKeyAllocationConfiguration: SlotAllocationConfiguration {
+        let codexKeys = agentKeyProviders.keys.sorted().filter {
+            agentKeyProviders[$0] == .codex
+        }
+        let partitions = [AgentProviderID.codex, .claudeCode].compactMap { provider in
+            let keys = agentKeyProviders.keys.sorted().filter { agentKeyProviders[$0] == provider }
+            return keys.isEmpty ? nil : SlotAllocationRule(keys: keys, provider: provider)
+        }
+        let fixedCodexSlots = codexKeys.prefix(CodexMicroSnapshot.slotCount).enumerated().map {
+            sourceSlot, physicalKey in
+            SlotAllocationRule(
+                keys: [physicalKey],
+                source: AgentObservationSource.codexMicro.rawValue,
+                sourceSlot: sourceSlot
+            )
+        }
+        return SlotAllocationConfiguration(
+            mode: .partitioned,
+            activeKeyCount: PhysicalAgentKeySnapshot.keyCount,
+            partitions: partitions,
+            fixed: fixedCodexSlots
+        )
     }
 
     private var agentDebugEnabled: Bool {
@@ -1859,7 +1939,7 @@ final class AppModel {
         guard enhancedKeyboardEnabled,
               enhancedDeliveryTransport == .bluetooth,
               enhancedActiveGeneration != nil,
-              (0..<CodexMicroSnapshot.slotCount).contains(slot) else { return }
+              (0..<PhysicalAgentKeySnapshot.keyCount).contains(slot) else { return }
         routeAgentSelection(at: slot)
     }
 
