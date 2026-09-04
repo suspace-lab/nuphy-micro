@@ -2824,7 +2824,7 @@ final class AppModel {
                     let page = try AgentDiagnosticCounterPage(frame: frame)
                     recordDiagnosticInbound(kind: .counters, wireNonce: frame.nonce)
                     handleDiagnosticCounterPage(page)
-                case .traceChunk:
+                case .traceChunk, .agentKeyV3:
                     return
                 }
             } catch {

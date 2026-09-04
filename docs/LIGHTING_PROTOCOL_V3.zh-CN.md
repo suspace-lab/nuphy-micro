@@ -75,6 +75,8 @@ USB Agent Key report：`[0]=0xB6, [1]=3, [2]=1, [3]=keyIndex, [4...7]=generation
 
 ## 当前边界与后续
 
+BLE 分阶段代码与接线边界见 [BLE 十键实施进度](BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md)。
+
 1. BLE 六键原始事件 usage 是 `0x87...0x8C`，电量 digits 是 `0x8D...0x96`。禁止将十键直接编码成 `base + index`。BLE v3 需要新的版本化 snapshot/receipt 和 framed Agent Key，再进行 FULL/SAFE/重连矩阵验证。
 2. 现有诊断 schema v1 不能表达 v3 sparse mask；App 在 USB v3 会话关闭该 capture 入口，固件 legacy mirror 不能视为十键完整证明。后续需定义同一 canonical payload/digest 的 state/render proof。
 3. 本实现不执行刷写。上线前需按开发规范验证 1/0 键、稀疏 mask、所有状态、短按/长按、换位、退出、断连、TTL、睡眠恢复及持续运行，并记录 App commit、固件 SHA-256 和官方恢复路径。

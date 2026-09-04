@@ -8,6 +8,8 @@ public enum AgentDiagnosticFrameType: UInt8, CaseIterable, Sendable {
     case renderProof = 4
     case counters = 5
     case traceChunk = 6
+    /// Reserved for negotiated ten-key BLE input; not a legacy raw usage.
+    case agentKeyV3 = 7
 }
 
 public enum AgentDiagnosticRequestKind: UInt8, CaseIterable, Sendable {

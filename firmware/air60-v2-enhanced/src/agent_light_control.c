@@ -26,7 +26,8 @@ uint8_t agent_control_encode_frame(
     uint8_t symbol_capacity) {
     uint8_t required = (uint8_t)(AGENT_CONTROL_SYNC_SIZE +
         (payload_length + 5u) * 3u);
-    if (type < AGENT_CONTROL_HELLO || type > AGENT_CONTROL_COMMIT_RECEIPT ||
+    if ((type != AGENT_CONTROL_HELLO && type != AGENT_CONTROL_COMMIT_RECEIPT &&
+         type != AGENT_CONTROL_AGENT_KEY_V3) ||
         payload_length > AGENT_CONTROL_MAX_PAYLOAD || symbol_capacity < required)
         return 0;
 
@@ -48,6 +49,24 @@ uint8_t agent_control_encode_frame(
         symbols[output++] = frame[index] & 7u;
     }
     return output;
+}
+
+uint8_t agent_control_encode_agent_key_v3(
+    uint8_t key,
+    uint32_t generation,
+    uint16_t event_sequence,
+    uint16_t firmware_boot_id,
+    uint8_t *symbols,
+    uint8_t symbol_capacity) {
+    if (key >= 10u) return 0;
+    uint8_t payload[9];
+    payload[0] = key;
+    write_u32(&payload[1], generation);
+    write_u16(&payload[5], event_sequence);
+    write_u16(&payload[7], firmware_boot_id);
+    return agent_control_encode_frame(
+        AGENT_CONTROL_AGENT_KEY_V3, 0u, payload, sizeof(payload),
+        symbols, symbol_capacity);
 }
 
 uint8_t agent_control_encode_hello(

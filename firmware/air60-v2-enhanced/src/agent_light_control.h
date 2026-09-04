@@ -21,6 +21,8 @@
 typedef enum {
     AGENT_CONTROL_HELLO = 1,
     AGENT_CONTROL_COMMIT_RECEIPT = 2,
+    /* Codec only: do not emit until the complete BLE v3 runtime is negotiated. */
+    AGENT_CONTROL_AGENT_KEY_V3 = 7,
 } agent_control_frame_type_t;
 
 /* Returns zero if the payload is too large or output capacity is insufficient. */
@@ -34,6 +36,13 @@ uint8_t agent_control_encode_frame(
 uint8_t agent_control_encode_hello(
     const agent_light_transport_t *transport,
     uint8_t nonce,
+    uint8_t *symbols,
+    uint8_t symbol_capacity);
+uint8_t agent_control_encode_agent_key_v3(
+    uint8_t key,
+    uint32_t generation,
+    uint16_t event_sequence,
+    uint16_t firmware_boot_id,
     uint8_t *symbols,
     uint8_t symbol_capacity);
 uint8_t agent_control_encode_commit_receipt(
