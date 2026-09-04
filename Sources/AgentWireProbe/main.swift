@@ -364,7 +364,7 @@ struct AgentWireProbe {
         let transport = EnhancedNuPhyHIDTransport()
         print("Waiting for Air60 V2 USB Raw HID…")
         let product = try await waitForEnhancedConnection(transport)
-        guard case .capability(let hello?, _) = await waitForEnhancedInput(
+        guard case .capability(let hello?, _, _) = await waitForEnhancedInput(
             transport, timeout: .seconds(5), where: {
                 if case .capability = $0 { return true }
                 return false
@@ -500,7 +500,7 @@ struct AgentWireProbe {
     private static func inspectUSBCounters() async throws {
         let transport = EnhancedNuPhyHIDTransport()
         let product = try await waitForEnhancedConnection(transport)
-        guard case .capability(let hello?, let previousBLESessionSummary?) =
+        guard case .capability(let hello?, let previousBLESessionSummary?, _) =
             await waitForEnhancedInput(
             transport, timeout: .seconds(5), where: {
                 if case .capability = $0 { return true }
@@ -568,7 +568,7 @@ struct AgentWireProbe {
             throw ProbeError.timedOut("USB Raw HID connection")
         }
         switch state {
-        case .connected(let product): return product
+        case .connected(let product, _): return product
         case .incompatible: throw ProbeError.incompatibleFirmware
         default: throw ProbeError.timedOut("USB Raw HID connection")
         }

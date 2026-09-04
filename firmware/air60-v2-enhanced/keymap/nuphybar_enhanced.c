@@ -3,6 +3,7 @@
 #include "raw_hid.h"
 #include "via.h"
 #include "nuphybar_protocol.h"
+#include "nuphybar_protocol_v3.h"
 #include "nuphybar_ble.h"
 #include "agent_light_transport.h"
 #include "agent_light_control.h"
@@ -61,6 +62,7 @@ void rgb_matrix_update_pwm_buffers(void);
 
 static const uint8_t status_leds[5] = {69, 70, 71, 72, 73};
 static nuphybar_state_t nuphybar_state;
+static nuphybar_v3_state_t nuphybar_v3_state;
 static nuphybar_ble_receiver_t nuphybar_ble_receiver;
 static agent_light_transport_t agent_light_transport;
 static uint32_t diagnostic_boot_record;
@@ -190,6 +192,31 @@ static void mirror_usb_state(uint32_t now) {
     agent_light_state_t *mirror = &agent_light_transport.state;
     memset(mirror, 0, sizeof(*mirror));
     mirror->selected_key = AGENT_LIGHT_SELECTED_NONE;
+    if (nuphybar_v3_state.mode == NUPHYBAR_ACTIVE) {
+        mirror->synced = true;
+        mirror->last_update_ms = now;
+        mirror->active_key_count = NUPHYBAR_V3_KEY_COUNT;
+        if (nuphybar_v3_state.features & NUPHYBAR_FEATURE_SLOT_LIGHTS)
+            mirror->features |= AGENT_LIGHT_FEATURE_SLOT_LIGHTS;
+        if (nuphybar_v3_state.features & NUPHYBAR_FEATURE_STATUS_BAR)
+            mirror->features |= AGENT_LIGHT_FEATURE_STATUS_BAR;
+        if (nuphybar_v3_state.features & NUPHYBAR_FEATURE_TASK_SWITCHING)
+            mirror->features |= AGENT_LIGHT_FEATURE_TASK_SWITCHING;
+        if (nuphybar_v3_state.selected_key < NUPHYBAR_V3_KEY_COUNT)
+            mirror->selected_key = nuphybar_v3_state.selected_key;
+        for (uint8_t key = 0; key < NUPHYBAR_V3_KEY_COUNT; key++) {
+            if (!nuphybar_v3_key_managed(&nuphybar_v3_state, key)) continue;
+            uint8_t source = nuphybar_v3_state.states[key];
+            mirror->keys[key] = usb_agent_state(source);
+            if (source == NUPHYBAR_COMPLETE || source == NUPHYBAR_ERROR) {
+                mirror->events[key].active = true;
+                mirror->events[key].type = source == NUPHYBAR_COMPLETE
+                    ? AGENT_EVENT_COMPLETE : AGENT_EVENT_ERROR;
+                mirror->events[key].deadline = nuphybar_v3_state.lease_deadline;
+            }
+        }
+        return;
+    }
     if (nuphybar_state.mode != NUPHYBAR_ACTIVE) return;
     mirror->synced = true;
     mirror->last_update_ms = now;
@@ -917,6 +944,7 @@ static void service_ble_control(void) {
 static void ensure_initialized(void) {
     if (nuphybar_initialized) return;
     nuphybar_state_init(&nuphybar_state);
+    nuphybar_v3_state_init(&nuphybar_v3_state);
     nuphybar_ble_init(&nuphybar_ble_receiver);
     agent_light_transport_init(&agent_light_transport, AGENT_WIRE_AUTO);
 #if !NUPHYBAR_DIAGNOSTICS_ENABLE
@@ -991,13 +1019,16 @@ static void send_agent_key(uint8_t slot) {
     }
     uint8_t report[NUPHYBAR_RAW_REPORT_SIZE] = {0};
     report[0] = NUPHYBAR_EVENT_MAGIC;
-    report[1] = NUPHYBAR_VERSION;
+    bool v3_active = nuphybar_v3_state.mode == NUPHYBAR_ACTIVE;
+    report[1] = v3_active ? NUPHYBAR_V3_VERSION : NUPHYBAR_VERSION;
     report[2] = NUPHYBAR_EVENT_AGENT_KEY;
     report[3] = slot;
-    report[4] = (uint8_t)nuphybar_state.generation;
-    report[5] = (uint8_t)(nuphybar_state.generation >> 8);
-    report[6] = (uint8_t)(nuphybar_state.generation >> 16);
-    report[7] = (uint8_t)(nuphybar_state.generation >> 24);
+    uint32_t generation = v3_active
+        ? nuphybar_v3_state.generation : nuphybar_state.generation;
+    report[4] = (uint8_t)generation;
+    report[5] = (uint8_t)(generation >> 8);
+    report[6] = (uint8_t)(generation >> 16);
+    report[7] = (uint8_t)(generation >> 24);
     report[NUPHYBAR_RAW_REPORT_SIZE - 1] = nuphybar_crc8(
         report, NUPHYBAR_RAW_REPORT_SIZE - 1);
     raw_hid_send(report, NUPHYBAR_RAW_REPORT_SIZE);
@@ -1031,6 +1062,8 @@ static bool slot_is_controlled(uint8_t slot) {
             slot < nuphybar_state.active_key_count &&
             nuphybar_state.slots[slot] != NUPHYBAR_UNASSIGNED;
     }
+    if (nuphybar_v3_state.mode == NUPHYBAR_ACTIVE)
+        return nuphybar_v3_key_actionable(&nuphybar_v3_state, slot);
     return nuphybar_state.mode == NUPHYBAR_ACTIVE &&
         (nuphybar_state.features & NUPHYBAR_FEATURE_SLOT_LIGHTS) &&
         slot < nuphybar_state.active_key_count &&
@@ -1047,6 +1080,9 @@ static void fail_open_slot_hold(void) {
 
 static void service_slot_hold(void) {
     if (slot_hold_mode != SLOT_HOLD_PENDING) return;
+    uint32_t now = timer_read32();
+    nuphybar_tick(&nuphybar_state, now);
+    nuphybar_v3_tick(&nuphybar_v3_state, now);
     if (!slot_is_controlled(held_slot)) {
         fail_open_slot_hold();
         return;
@@ -1078,6 +1114,12 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
         data[15] = 0x44; /* diagnostic metadata present */
         data[16] = agent_diagnostic_boot_summary(diagnostic_boot_record);
 #endif
+        /* Optional extension: the legacy v2 prefix above remains unchanged,
+         * so older Apps keep working while newer Apps can opt into v3. */
+        data[17] = 0x33;
+        data[18] = NUPHYBAR_V3_VERSION;
+        data[19] = NUPHYBAR_V3_PACKET_SIZE;
+        data[20] = NUPHYBAR_V3_KEY_COUNT;
         return;
     }
 
@@ -1088,6 +1130,36 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
     if (data[2] != NUPHYBAR_VIA_VALUE_PACKET || data[0] != id_custom_set_value ||
         length < 3 + NUPHYBAR_PACKET_SIZE) {
         data[0] = id_unhandled;
+        return;
+    }
+
+    if (data[4] == NUPHYBAR_V3_VERSION) {
+        uint8_t acknowledgment[NUPHYBAR_V3_PACKET_SIZE];
+        agent_light_transport.observed_raw_changes++;
+        nuphybar_receive_result_t result = nuphybar_v3_receive(
+            &nuphybar_v3_state, &data[3], timer_read32(), acknowledgment);
+        if (result == NUPHYBAR_PACKET_INVALID) {
+            agent_light_transport.rejected_packets++;
+            fail_open_slot_hold();
+            data[0] = id_unhandled;
+            return;
+        }
+        if (nuphybar_v3_state.mode != NUPHYBAR_ACTIVE) fail_open_slot_hold();
+        if (result == NUPHYBAR_PACKET_ACCEPTED) {
+            // A new snapshot may remap this key to another task. A hold
+            // started under the previous generation must not select it.
+            if (data[5] == 1u) fail_open_slot_hold();
+            nuphybar_fail_open(&nuphybar_state);
+            agent_light_transport.accepted_packets++;
+            agent_light_transport.committed_snapshots++;
+            agent_light_transport.commit_sequence++;
+            agent_light_transport.last_commit_kind = AGENT_COMMIT_SNAPSHOT;
+            agent_light_transport.last_commit_tick = timer_read32();
+            memcpy(&data[3], acknowledgment, sizeof(acknowledgment));
+            data[23] = dev_info.rf_baterry <= 100 ? dev_info.rf_baterry : 100;
+            data[24] = (dev_info.rf_charge & 0x01u) ? 1 : 0;
+            data[25] = 0x42;
+        }
         return;
     }
 
@@ -1105,6 +1177,8 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
     if (old_trigger != nuphybar_state.trigger_position ||
         nuphybar_state.mode != NUPHYBAR_ACTIVE) fail_open_slot_hold();
     if (result == NUPHYBAR_PACKET_ACCEPTED) {
+        if (nuphybar_v3_state.mode == NUPHYBAR_ACTIVE) fail_open_slot_hold();
+        nuphybar_v3_fail_open(&nuphybar_v3_state);
         agent_light_transport.accepted_packets++;
         agent_light_transport.committed_snapshots++;
         agent_light_transport.commit_sequence++;
@@ -1151,6 +1225,7 @@ bool pre_process_record_user(uint16_t keycode, keyrecord_t *record) {
 bool process_record_user(uint16_t keycode, keyrecord_t *record) {
     ensure_initialized();
     if (nuphybar_tick(&nuphybar_state, timer_read32())) fail_open_slot_hold();
+    if (nuphybar_v3_tick(&nuphybar_v3_state, timer_read32())) fail_open_slot_hold();
 
     uint8_t position = physical_position(record);
     if (position == NUPHYBAR_FN_B_POSITION &&
@@ -1183,6 +1258,7 @@ void housekeeping_task_user(void) {
          * decoders and make the next BLE session advertise v2 afresh. */
         previous_link_was_usb = link_is_usb;
         nuphybar_fail_open(&nuphybar_state);
+        nuphybar_v3_fail_open(&nuphybar_v3_state);
         nuphybar_ble_init(&nuphybar_ble_receiver);
         agent_light_release(&agent_light_transport);
         fail_open_slot_hold();
@@ -1201,6 +1277,7 @@ void housekeeping_task_user(void) {
     if (dev_info.link_mode != LINK_USB) {
         if (dev_info.rf_state != RF_CONNECT) {
             nuphybar_fail_open(&nuphybar_state);
+            nuphybar_v3_fail_open(&nuphybar_v3_state);
             nuphybar_ble_receiver.compact_authoritative = false;
             nuphybar_ble_init(&nuphybar_ble_receiver);
             agent_light_release(&agent_light_transport);
@@ -1355,6 +1432,7 @@ void housekeeping_task_user(void) {
         mirror_usb_state(now);
         agent_light_tick(&agent_light_transport, now);
 #endif
+        if (nuphybar_v3_tick(&nuphybar_v3_state, now)) fail_open_slot_hold();
         nuphybar_ble_receiver.compact_authoritative = false;
     }
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
@@ -1373,6 +1451,7 @@ void housekeeping_task_user(void) {
      * before they ever reach the IS31 drivers. */
     render_enhancement();
     if ((nuphybar_state.mode == NUPHYBAR_ACTIVE ||
+         nuphybar_v3_state.mode == NUPHYBAR_ACTIVE ||
          agent_light_transport.state.synced ||
          agent_light_v2_authoritative(&agent_light_transport) || left_battery_held) &&
         timer_elapsed32(last_enhanced_led_flush) >= 16u) {
@@ -1416,8 +1495,35 @@ void nuphybar_rf_led_observed(uint8_t raw) {
 static void render_enhancement(void) {
     ensure_initialized();
     if (nuphybar_tick(&nuphybar_state, timer_read32())) fail_open_slot_hold();
+    if (nuphybar_v3_tick(&nuphybar_v3_state, timer_read32())) fail_open_slot_hold();
     if (left_battery_held) render_left_battery();
     uint32_t now = timer_read32();
+    if (dev_info.link_mode == LINK_USB &&
+        nuphybar_v3_state.mode == NUPHYBAR_ACTIVE) {
+        nuphybar_rgb_t color;
+        for (uint8_t key = 0; key < NUPHYBAR_V3_KEY_COUNT; key++) {
+            if ((nuphybar_v3_state.features & NUPHYBAR_FEATURE_SLOT_LIGHTS) == 0) break;
+            if (!nuphybar_v3_key_managed(&nuphybar_v3_state, key)) continue;
+            uint8_t led = g_led_config.matrix_co[1][key + 1];
+            if (led == NO_LED) continue;
+            if (nuphybar_v3_key_color(&nuphybar_v3_state, key, now, &color)) {
+                rgb_matrix_set_color(led, color.red, color.green, color.blue);
+            } else {
+                /* Managed but currently unassigned is deliberately dark;
+                 * unmanaged keys retain the keyboard's ordinary RGB layer. */
+                rgb_matrix_set_color(led, 0, 0, 0);
+            }
+        }
+        for (uint8_t pixel = 0; pixel < 5; pixel++) {
+            if (nuphybar_v3_status_color(
+                    &nuphybar_v3_state, pixel, now, &color)) {
+                uint8_t level = side_light <= 5 ? side_light_table[side_light] : 255;
+                nuphybar_apply_stock_side_brightness(&color, level);
+                rgb_matrix_set_color(status_leds[pixel], color.red, color.green, color.blue);
+            }
+        }
+        return;
+    }
     if (dev_info.link_mode != LINK_USB &&
         agent_light_v2_authoritative(&agent_light_transport)) {
         nuphybar_rgb_t agent_color;

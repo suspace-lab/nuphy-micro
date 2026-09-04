@@ -1,10 +1,15 @@
 import Testing
 @testable import AgentLightHID
 
-@Test("Bluetooth Agent Key decoding covers the complete number row")
-func bluetoothAgentKeyDecodesTenSlots() {
-    let usages = (0..<10).map { BluetoothAgentKeyUsage.base + UInt8($0) }
-    #expect(BluetoothAgentKeyUsage.slots(in: usages) == Set(0..<10))
+@Test("Bluetooth v2 battery digits never decode as extended Agent Keys")
+func bluetoothAgentKeyDoesNotConsumeBatteryDigits() {
+    let usages = (0..<6).map { BluetoothAgentKeyUsage.base + UInt8($0) }
+    #expect(BluetoothAgentKeyUsage.slots(in: usages) == Set(0..<6))
+    for digit in UInt8(0)...9 {
+        #expect(BluetoothAgentKeyUsage.slots(in: [
+            BluetoothBatteryTelemetryDecoder.digitBase + digit,
+        ]).isEmpty)
+    }
 }
 
 @Test("firmware Agent-state diagnostic usages decode all internal states")

@@ -16,6 +16,8 @@ public enum LightingProtocolV3Error: Error, Equatable, Sendable {
     case invalidLease(UInt8)
     case invalidBrightnessLevel(UInt8)
     case nonzeroReserved(UInt8)
+    case snapshotNotEnabled
+    case invalidControlPayload
 }
 
 /// Ten-key successor to `LightingPacketV2`. The upstream Codex source remains
@@ -58,6 +60,14 @@ public struct LightingPacketV3: Equatable, Sendable {
             throw LightingProtocolV3Error.invalidBrightnessLevel(brightnessLevel)
         }
         guard leaseSeconds > 0 else { throw LightingProtocolV3Error.invalidLease(leaseSeconds) }
+        if kind == .snapshot, !features.contains(.enabled) {
+            throw LightingProtocolV3Error.snapshotNotEnabled
+        }
+        if kind != .snapshot,
+           !features.isEmpty || managedMask != 0 || selectedKey != nil ||
+           aggregateState != .unassigned || states.contains(where: { $0 != .unassigned }) {
+            throw LightingProtocolV3Error.invalidControlPayload
+        }
         let snapshot = try PhysicalAgentKeySnapshot(
             generation: generation,
             managedMask: managedMask,
@@ -156,6 +166,9 @@ public struct LightingPacketV3: Equatable, Sendable {
             throw LightingProtocolV3Error.invalidKeyCount(bytes[17])
         }
         guard bytes[18] == 0 else { throw LightingProtocolV3Error.nonzeroReserved(bytes[18]) }
+        guard bytes[13] & 0xC0 == 0 else {
+            throw LightingProtocolV3Error.nonzeroReserved(bytes[13] & 0xC0)
+        }
         guard bytes[16] > 0 else { throw LightingProtocolV3Error.invalidLease(bytes[16]) }
 
         let packedStates = UInt32(bytes[10])

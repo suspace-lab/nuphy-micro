@@ -19,6 +19,7 @@ typedef struct {
     uint8_t selected_key;
     uint8_t aggregate_state;
     uint32_t lease_deadline;
+    nuphybar_selection_transition_t selection_transition;
 } nuphybar_v3_state_t;
 
 void nuphybar_v3_state_init(nuphybar_v3_state_t *state);
@@ -31,3 +32,13 @@ nuphybar_receive_result_t nuphybar_v3_receive(
 bool nuphybar_v3_tick(nuphybar_v3_state_t *state, uint32_t now);
 bool nuphybar_v3_key_managed(const nuphybar_v3_state_t *state, uint8_t key);
 bool nuphybar_v3_key_actionable(const nuphybar_v3_state_t *state, uint8_t key);
+bool nuphybar_v3_key_color(
+    const nuphybar_v3_state_t *state,
+    uint8_t key,
+    uint32_t now,
+    nuphybar_rgb_t *color);
+bool nuphybar_v3_status_color(
+    const nuphybar_v3_state_t *state,
+    uint8_t pixel,
+    uint32_t now,
+    nuphybar_rgb_t *color);

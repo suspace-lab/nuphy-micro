@@ -67,7 +67,9 @@ public enum BluetoothAgentKeyUsage {
 
     public static func slots(in report: [UInt8]) -> Set<Int> {
         Set(report.compactMap { usage in
-            guard (base...(base + UInt8(PhysicalAgentKeySnapshot.keyCount - 1))).contains(usage) else {
+            // Legacy v2 battery digits start at 0x8D. Keys 7–0 must use a
+            // future framed event, never extend this raw usage range.
+            guard (base...(base + UInt8(CodexMicroSnapshot.slotCount - 1))).contains(usage) else {
                 return nil
             }
             return Int(usage - base)

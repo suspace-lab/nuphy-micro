@@ -10,7 +10,7 @@ public enum EnhancedNuPhyHIDError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .deviceNotConnected: "未找到 USB 连接的 Air60 V2 enhanced 固件"
-        case .incompatibleFirmware: "Air60 V2 固件不支持 Nuphy Micro Lighting Protocol v2"
+        case .incompatibleFirmware: "Air60 V2 固件不支持兼容的 Nuphy Micro Lighting Protocol"
         case .reportFailed: "无法向 Air60 V2 enhanced 固件发送状态"
         }
     }
@@ -19,16 +19,35 @@ public enum EnhancedNuPhyHIDError: Error, LocalizedError, Equatable, Sendable {
 public enum EnhancedNuPhyConnectionState: Equatable, Sendable {
     case disconnected
     case probing(productName: String)
-    case connected(productName: String)
+    case connected(productName: String, lighting: EnhancedLightingCapability)
     case incompatible(productName: String)
+}
+
+public struct EnhancedLightingCapability: Equatable, Sendable {
+    public let protocolVersion: UInt8
+    public let packetByteCount: Int
+    public let keyCount: Int
+
+    public init(protocolVersion: UInt8, packetByteCount: Int, keyCount: Int) {
+        self.protocolVersion = protocolVersion
+        self.packetByteCount = packetByteCount
+        self.keyCount = keyCount
+    }
+
+    public static let legacyV2 = Self(
+        protocolVersion: LightingPacketV2.version,
+        packetByteCount: LightingPacketV2.byteCount,
+        keyCount: CodexMicroSnapshot.slotCount
+    )
 }
 
 public enum EnhancedHIDInput: Equatable, Sendable {
     case capability(
         diagnostics: AgentDiagnosticHello?,
-        previousBLESessionSummary: UInt8?
+        previousBLESessionSummary: UInt8?,
+        lighting: EnhancedLightingCapability
     )
-    case acknowledgment(LightingPacketV2, battery: NuPhyBatteryState?)
+    case acknowledgment(generation: UInt32, protocolVersion: UInt8, battery: NuPhyBatteryState?)
     case agentKey(slot: Int, generation: UInt32)
     case diagnostic(AgentDiagnosticDecodeEvent)
 }
@@ -52,7 +71,7 @@ public struct EnhancedDiagnosticRequest: Equatable, Sendable {
 }
 
 /// VIA's Raw HID endpoint owns 32-byte reports. Nuphy Micro uses a dedicated VIA
-/// custom value and embeds the fixed 16-byte Lighting Protocol v2 packet.
+/// custom value and embeds a 16-byte v2 or negotiated 20-byte v3 packet.
 public enum EnhancedHIDFrameCodec {
     public static let reportSize = 32
     public static let viaSetValue: UInt8 = 0x07
@@ -62,6 +81,7 @@ public enum EnhancedHIDFrameCodec {
     public static let capabilityValue: UInt8 = 0x4f
     public static let diagnosticValue: UInt8 = 0x50
     public static let eventMagic: UInt8 = 0xb6
+    public static let v3CapabilityMarker: UInt8 = 0x33
 
     public static func capabilityRequest() -> [UInt8] {
         var report = Array(repeating: UInt8(0), count: reportSize)
@@ -125,9 +145,23 @@ public enum EnhancedHIDFrameCodec {
             } else {
                 diagnostics = nil
             }
+            let lighting: EnhancedLightingCapability
+            if report[17] == v3CapabilityMarker,
+               report[18] == LightingPacketV3.version,
+               report[19] == LightingPacketV3.byteCount,
+               report[20] == PhysicalAgentKeySnapshot.keyCount {
+                lighting = .init(
+                    protocolVersion: report[18],
+                    packetByteCount: Int(report[19]),
+                    keyCount: Int(report[20])
+                )
+            } else {
+                lighting = .legacyV2
+            }
             return .capability(
                 diagnostics: diagnostics,
-                previousBLESessionSummary: report[15] == 0x44 ? report[16] : nil
+                previousBLESessionSummary: report[15] == 0x44 ? report[16] : nil,
+                lighting: lighting
             )
         }
         if report[0] == viaSetValue,
@@ -144,7 +178,31 @@ public enum EnhancedHIDFrameCodec {
             } else {
                 battery = nil
             }
-            return .acknowledgment(packet, battery: battery)
+            return .acknowledgment(
+                generation: packet.generation,
+                protocolVersion: LightingPacketV2.version,
+                battery: battery
+            )
+        }
+        if report[0] == viaSetValue,
+           report[1] == customChannel,
+           report[2] == lightingValue,
+           let packet = try? LightingPacketV3.decode(Array(report[3..<23])),
+           packet.kind == .acknowledgment {
+            let battery: NuPhyBatteryState?
+            if report[25] == 0x42, report[23] <= 100, report[24] <= 1 {
+                battery = NuPhyBatteryState(
+                    percent: Int(report[23]),
+                    isCharging: report[24] == 1
+                )
+            } else {
+                battery = nil
+            }
+            return .acknowledgment(
+                generation: packet.generation,
+                protocolVersion: LightingPacketV3.version,
+                battery: battery
+            )
         }
         let agentKeyLimit: UInt8 = report[1] == LightingPacketV3.version
             ? UInt8(PhysicalAgentKeySnapshot.keyCount)
@@ -260,6 +318,11 @@ public final class EnhancedNuPhyHIDTransport: @unchecked Sendable {
         try queue.sync { try sendReportOnQueue(report) }
     }
 
+    public func send(_ packet: LightingPacketV3) throws {
+        let report = EnhancedHIDFrameCodec.lighting(packet)
+        try queue.sync { try sendReportOnQueue(report) }
+    }
+
     public func sendAgentDiagnosticRequest(
         kind: AgentDiagnosticRequestKind,
         option: Int,
@@ -370,10 +433,10 @@ public final class EnhancedNuPhyHIDTransport: @unchecked Sendable {
         guard let input = EnhancedHIDFrameCodec.decode(
             bytes, diagnosticRequest: pendingDiagnosticRequest
         ) else { return }
-        if case .capability = input, let device {
+        if case .capability(_, _, let lighting) = input, let device {
             probeTimeout?.cancel()
             probeTimeout = nil
-            stateContinuation.yield(.connected(productName: productName(device)))
+            stateContinuation.yield(.connected(productName: productName(device), lighting: lighting))
         }
         if case .diagnostic(let event) = input {
             let completedRequest = pendingDiagnosticRequest

@@ -3,25 +3,34 @@
 This is a separate, source-built enhanced firmware for **NuPhy Air60 V2 ANSI**.
 It does not replace or modify the verified `stable-v7` builder.
 
-It adds the compatible NuphyMicro Lighting Protocol v2 endpoint through
+It adds compatible NuphyMicro Lighting Protocol v2/v3 endpoints through
 QMK/VIA Raw HID. The C symbol and keymap names still say `nuphybar` where they
 are part of the wire/build compatibility surface; they are not a second app.
 
-- the App can take over a configurable `1`–`6` number-key prefix; the fast
-  protocol and firmware reserve support for all ten number-row keys;
+- USB v3 can configure sparse ownership across all ten number-row keys
+  (`1`–`9`, `0`); legacy USB v2 and Bluetooth v2 retain a six-key prefix;
 - the right five LEDs show the aggregate state;
 - a short press on a controlled number key types normally, while a 500 ms hold
   emits its Agent Key event; number keys outside the configured range remain
   completely ordinary;
-- NuphyMicro/Codex brightness scales only overridden number keys `1`–`6`;
+- NuphyMicro/Codex brightness scales only overridden number keys;
 - the right status bar follows NuPhy's stock six-level side-light brightness;
 - holding `Fn+B` shows battery charge on the left five LEDs; the bar empties
   from top to bottom and restores ordinary lighting when released;
-- invalid packets, disable, or a transport-specific state lease timeout atomically
+- invalid legacy packets, disable, or a transport-specific state lease timeout atomically
   return all keys and LEDs to NuPhy's ordinary behavior (5 seconds for USB,
   15 seconds for the compact BLE path, and 20 seconds for legacy Agent Wire).
 
-USB uses the full 16-byte v2 packet over VIA Raw HID. Bluetooth first discovers
+USB negotiates a 20-byte v3 packet through an optional capability extension,
+while preserving the 16-byte v2 prefix/endpoint for older Apps and firmware.
+The ten-key USB path is **experimental: build/unit-test validated, not yet
+flashed or hardware-validated**. Its sparse mask, ACK layout, leases, golden
+vector and remaining BLE/diagnostic boundaries are specified in
+[`../../docs/LIGHTING_PROTOCOL_V3.zh-CN.md`](../../docs/LIGHTING_PROTOCOL_V3.zh-CN.md).
+Malformed v3 packets preserve the previous snapshot without renewing its lease;
+disable, link changes and TTL expire its ownership normally.
+
+Bluetooth first discovers
 the Agent Wire v2 capability in both production and diagnostics-on enhanced
 firmware, then uses the same standard Keyboard LED Output Report ID 1 for
 low-latency state delivery: a one-slot change is a delta, while selected or

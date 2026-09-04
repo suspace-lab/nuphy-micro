@@ -1,6 +1,53 @@
 import Testing
 @testable import AgentLightCore
 
+@Test("Lighting v3 uses the same golden packet as the C receiver")
+func lightingV3FirmwareGolden() throws {
+    let physical = try PhysicalAgentKeySnapshot(
+        generation: 7, managedMask: 0x0205,
+        states: [.thinking] + Array(repeating: .unassigned, count: 8) + [.requiresInput],
+        selectedKey: 9
+    )
+    let packet = try LightingPacketV3.snapshot(
+        physical, features: [.slotLights, .statusBar, .taskSwitching], brightnessLevel: 11
+    )
+    let golden: [UInt8] = [
+        0xa5, 0x03, 0x01, 0xbf, 0x07, 0x00, 0x00, 0x00, 0x09, 0x04,
+        0x02, 0x00, 0x00, 0x20, 0x05, 0x02, 0x05, 0x0a, 0x00, 0x16,
+    ]
+    #expect(packet.encode() == golden)
+    #expect(try LightingPacketV3.decode(golden) == packet)
+    var reserved = golden
+    reserved[13] |= 0xC0
+    reserved[19] = LightingPacketV2.checksum(reserved.dropLast())
+    #expect(throws: LightingProtocolV3Error.nonzeroReserved(0xC0)) {
+        try LightingPacketV3.decode(reserved)
+    }
+    var disabledSnapshot = golden
+    disabledSnapshot[3] &= ~LightingFeatureFlags.enabled.rawValue
+    disabledSnapshot[19] = LightingPacketV2.checksum(disabledSnapshot.dropLast())
+    #expect(throws: LightingProtocolV3Error.snapshotNotEnabled) {
+        try LightingPacketV3.decode(disabledSnapshot)
+    }
+}
+
+@Test("Lighting v3 control frames are canonical and round-trip")
+func lightingV3ControlFrames() throws {
+    for packet in [
+        try LightingPacketV3.heartbeat(generation: 12),
+        try LightingPacketV3.disable(generation: 13),
+        try LightingPacketV3(kind: .acknowledgment, generation: 14),
+    ] {
+        #expect(try LightingPacketV3.decode(packet.encode()) == packet)
+        var malformed = packet.encode()
+        malformed[14] = 1
+        malformed[19] = LightingPacketV2.checksum(malformed.dropLast())
+        #expect(throws: LightingProtocolV3Error.invalidControlPayload) {
+            try LightingPacketV3.decode(malformed)
+        }
+    }
+}
+
 @Test("Lighting v3 round-trips a sparse ten-key physical layout")
 func lightingV3SparseSnapshotRoundTrip() throws {
     let physical = try PhysicalAgentKeySnapshot(

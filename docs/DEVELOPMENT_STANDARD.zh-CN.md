@@ -34,7 +34,7 @@
 - Agent 生命周期文件是普通 Agent 聚合状态的持久权威；macOS 通知只负责唤醒。
 - Codex Micro snapshot 是六槽/selected 状态的权威；App 可以裁剪产品可见范围，但不能凭 UI 状态反推设备状态。
 - Codex Micro 重建映射时的 live 六槽全空窗口不是 release；在已有 assigned snapshot 时必须保留上一份状态。部分 `unassigned` 与 source 的 `nil` 断开仍是权威清除边界。
-- USB enhanced 路径以已接受的 Lighting Protocol v2 snapshot 为权威。
+- USB enhanced 路径以协商版本下已接受的 Lighting Protocol v2/v3 snapshot 为权威；v3 的物理十键与 sparse managed mask 定义见 [`LIGHTING_PROTOCOL_V3.zh-CN.md`](LIGHTING_PROTOCOL_V3.zh-CN.md)。
 - Bluetooth enhanced 路径以固件已原子提交的 Agent Wire metadata + snapshot 为权威。
 - 输入接管必须直接读取已提交的协议状态，禁止读取 RGB 渲染缓存、UI 展示值或 legacy 状态的副作用。
 

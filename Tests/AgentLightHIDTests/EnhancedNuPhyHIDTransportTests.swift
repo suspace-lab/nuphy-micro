@@ -72,19 +72,61 @@ func enhancedHIDCodecRoundTrip() throws {
         generation: 9
     )
     var response = EnhancedHIDFrameCodec.lighting(acknowledgment)
-    #expect(EnhancedHIDFrameCodec.decode(response) == .acknowledgment(acknowledgment, battery: nil))
+    #expect(EnhancedHIDFrameCodec.decode(response) == .acknowledgment(
+        generation: acknowledgment.generation,
+        protocolVersion: LightingPacketV2.version,
+        battery: nil
+    ))
     response[19] = 73
     response[20] = 1
     response[21] = 0x42
     #expect(EnhancedHIDFrameCodec.decode(response) == .acknowledgment(
-        acknowledgment,
+        generation: acknowledgment.generation,
+        protocolVersion: LightingPacketV2.version,
         battery: .init(percent: 73, isCharging: true)
     ))
 
     response = EnhancedHIDFrameCodec.capabilityRequest()
     response[3...6] = [UInt8(ascii: "N"), UInt8(ascii: "B"), 2, 16]
     #expect(EnhancedHIDFrameCodec.decode(response) == .capability(
-        diagnostics: nil, previousBLESessionSummary: nil
+        diagnostics: nil,
+        previousBLESessionSummary: nil,
+        lighting: .legacyV2
+    ))
+}
+
+@Test("enhanced HID codec negotiates v3 without breaking the legacy v2 capability prefix")
+func enhancedHIDV3CapabilityAndAcknowledgment() throws {
+    var capability = EnhancedHIDFrameCodec.capabilityRequest()
+    capability[3...6] = [UInt8(ascii: "N"), UInt8(ascii: "B"), 2, 16]
+    capability[17...20] = [
+        EnhancedHIDFrameCodec.v3CapabilityMarker,
+        LightingPacketV3.version,
+        UInt8(LightingPacketV3.byteCount),
+        UInt8(PhysicalAgentKeySnapshot.keyCount),
+    ]
+    #expect(EnhancedHIDFrameCodec.decode(capability) == .capability(
+        diagnostics: nil,
+        previousBLESessionSummary: nil,
+        lighting: .init(protocolVersion: 3, packetByteCount: 20, keyCount: 10)
+    ))
+    capability[20] = 11
+    guard case .capability(_, _, let fallback) = EnhancedHIDFrameCodec.decode(capability) else {
+        Issue.record("legacy prefix must remain valid")
+        return
+    }
+    #expect(fallback == .legacyV2)
+
+    let acknowledgment = try LightingPacketV3(
+        kind: .acknowledgment,
+        generation: 44
+    )
+    var response = EnhancedHIDFrameCodec.lighting(acknowledgment)
+    response[23...25] = [64, 0, 0x42]
+    #expect(EnhancedHIDFrameCodec.decode(response) == .acknowledgment(
+        generation: 44,
+        protocolVersion: 3,
+        battery: .init(percent: 64, isCharging: false)
     ))
 }
 
@@ -97,7 +139,7 @@ func enhancedHIDDiagnosticCodec() throws {
     capability[13...14] = [0x34, 0x12]
     capability[15] = 0x44
     capability[16] = 0x2F
-    guard case .capability(let hello, let summary) =
+    guard case .capability(let hello, let summary, let lighting) =
         EnhancedHIDFrameCodec.decode(capability) else {
         Issue.record("diagnostic capability was not decoded")
         return
@@ -107,6 +149,7 @@ func enhancedHIDDiagnosticCodec() throws {
     #expect(hello?.capability == .auto)
     #expect(hello?.firmwareBuildId == 0x0135081d)
     #expect(summary == 0x2F)
+    #expect(lighting == .legacyV2)
 
     let capture = try EnhancedDiagnosticRequest(kind: .capture, option: 4, nonce: 27)
     let request = EnhancedHIDFrameCodec.diagnosticRequest(capture)
@@ -150,5 +193,17 @@ func enhancedAgentKeyEvent() {
     event[31] = LightingPacketV2.checksum(event.prefix(31))
     #expect(EnhancedHIDFrameCodec.decode(event) == .agentKey(slot: 4, generation: 7))
     event[8] = 1
+    #expect(EnhancedHIDFrameCodec.decode(event) == nil)
+    event[8] = 0
+    event[1] = 3
+    event[3] = 9
+    event[31] = LightingPacketV2.checksum(event.prefix(31))
+    #expect(EnhancedHIDFrameCodec.decode(event) == .agentKey(slot: 9, generation: 7))
+    event[1] = 2
+    event[31] = LightingPacketV2.checksum(event.prefix(31))
+    #expect(EnhancedHIDFrameCodec.decode(event) == nil)
+    event[1] = 3
+    event[3] = 10
+    event[31] = LightingPacketV2.checksum(event.prefix(31))
     #expect(EnhancedHIDFrameCodec.decode(event) == nil)
 }

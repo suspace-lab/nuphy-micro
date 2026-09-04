@@ -428,8 +428,8 @@ final class AppModel {
     var agentKeyTaskIDsByKey: [Int: String] = [:]
     var agentKeyOverflowCount = 0
     var agentKeyManagedCount = PhysicalAgentKeySnapshot.keyCount
-    /// Until Lighting v3 negotiation lands, both reliable enhanced transports
-    /// can commit only the first six physical number keys.
+    /// The UI always models ten physical keys. This value is negotiated per
+    /// USB firmware session and remains six for the BLE v2 transport.
     var agentKeySupportedCount = CodexMicroSnapshot.slotCount
     var activeMonitoringSources: [AgentProviderID: AgentObservationSource] = [
         .codex: .codexMicro,
@@ -481,6 +481,10 @@ final class AppModel {
         diagnosticCounterCapturePhase != nil
     }
     var canBeginDiagnosticCapture: Bool {
+        // Diagnostic schema v1 cannot express v3's sparse managed mask.
+        // Do not present its legacy projection as a complete ten-key proof.
+        if enhancedDeliveryTransport == .usb,
+           usbLightingCapability.protocolVersion == LightingPacketV3.version { return false }
         let transportReady = switch enhancedDeliveryTransport {
         case .usb: enhancedDeviceReady
         case .bluetooth: bluetoothEnhancedAvailable
@@ -557,6 +561,8 @@ final class AppModel {
     @ObservationIgnored private var systemWakeMonitor: SystemWakeMonitor?
     @ObservationIgnored private var isDeliveryReady = false
     @ObservationIgnored private var enhancedDeviceReady = false
+    @ObservationIgnored private var usbLightingCapability: EnhancedLightingCapability = .legacyV2
+    @ObservationIgnored private var usbLightingDelivery = USBLightingDeliveryState()
     @ObservationIgnored private var enhancedGeneration = UInt32(
         truncatingIfNeeded: Int64(Date().timeIntervalSince1970 * 1_000)
     )
@@ -1161,6 +1167,8 @@ final class AppModel {
 
     private func rebuildCanonicalAgentSnapshot(now: Date = Date()) {
         let previous = canonicalAgentSnapshot
+        let previousPhysical = physicalAgentKeySnapshot
+        let previousTaskIDs = agentKeyTaskIDsByKey
         let previousTasks = agentTasks
         agentTasks = agentAggregator.tasks(now: now)
         agentAllocation = SlotAllocationEngine(
@@ -1187,7 +1195,11 @@ final class AppModel {
 
         guard !agentAllocation.assigned.isEmpty else {
             canonicalAgentSnapshot = nil
-            if previous != nil { clearEnhancedLightingIfNeeded() }
+            if enhancedDeviceReady, usbLightingCapability.protocolVersion == LightingPacketV3.version {
+                if previousPhysical != physicalAgentKeySnapshot { sendEnhancedSnapshotIfPossible() }
+            } else if previous != nil {
+                clearEnhancedLightingIfNeeded()
+            }
             return
         }
         let legacySlots = (0..<CodexMicroSnapshot.slotCount).map { key -> CodexMicroSlotState in
@@ -1212,7 +1224,10 @@ final class AppModel {
                 .joined(separator: ",") ?? "released"
             hidLogger.debug("[bluetooth] canonical state changed [\(states, privacy: .public)]")
         }
-        if canonicalAgentSnapshot != previous { sendEnhancedSnapshotIfPossible() }
+        if canonicalAgentSnapshot != previous || previousPhysical != physicalAgentKeySnapshot ||
+            previousTaskIDs != agentKeyTaskIDsByKey {
+            sendEnhancedSnapshotIfPossible()
+        }
     }
 
     private var agentKeyAllocationConfiguration: SlotAllocationConfiguration {
@@ -1835,6 +1850,9 @@ final class AppModel {
             lastBluetoothLightingSnapshot = nil
             lastBluetoothLightingFeatures = []
             enhancedDeviceReady = false
+            usbLightingCapability = .legacyV2
+            usbLightingDelivery = USBLightingDeliveryState()
+            agentKeySupportedCount = CodexMicroSnapshot.slotCount
             enhancedDisableGeneration = nil
             // Callback order can race with the BLE ready callback. Invalidate
             // unconditionally so even a USB-removal callback observed after
@@ -1857,10 +1875,16 @@ final class AppModel {
             sendEnhancedSnapshotIfPossible()
         case .probing:
             enhancedDeviceReady = false
+            usbLightingCapability = .legacyV2
+            usbLightingDelivery = USBLightingDeliveryState()
+            agentKeySupportedCount = CodexMicroSnapshot.slotCount
             enhancedKeyboardStatus = .probing
-        case .connected:
+        case .connected(_, let lighting):
             recordDiagnosticConnection(.usb, connected: true)
             enhancedDeviceReady = true
+            usbLightingCapability = lighting
+            usbLightingDelivery = USBLightingDeliveryState()
+            agentKeySupportedCount = lighting.keyCount
             lastBluetoothConfiguration = nil
             lastBluetoothAgentWireV2Configuration = nil
             bluetoothAgentWireV2Advertised = true
@@ -1885,6 +1909,9 @@ final class AppModel {
         case .incompatible:
             recordDiagnosticConnection(.usb, connected: false, failed: true)
             enhancedDeviceReady = false
+            usbLightingCapability = .legacyV2
+            usbLightingDelivery = USBLightingDeliveryState()
+            agentKeySupportedCount = CodexMicroSnapshot.slotCount
             lastBluetoothConfiguration = nil
             lastBluetoothAgentWireV2Configuration = nil
             bluetoothAgentWireV2Advertised = true
@@ -1904,7 +1931,9 @@ final class AppModel {
 
     private func handleEnhancedInput(_ input: EnhancedHIDInput) {
         switch input {
-        case .capability(let diagnostics, _):
+        case .capability(let diagnostics, _, _):
+            // Connection events carry the negotiated lighting capability.
+            // Do not let a delayed input from a removed device restore it.
             if let diagnostics {
                 diagnosticSupported = diagnostics.schema >= AgentDiagnosticState.schema
                 diagnosticSchema = diagnostics.schema
@@ -1917,17 +1946,26 @@ final class AppModel {
                     capability: diagnostics.capability
                 )
             }
-        case .acknowledgment(let packet, let battery):
+        case .acknowledgment(let generation, let protocolVersion, let battery):
             if let battery { updateEnhancedBattery(battery) }
-            if packet.generation == enhancedDisableGeneration {
+            if generation == enhancedDisableGeneration,
+               protocolVersion == usbLightingCapability.protocolVersion {
                 enhancedDisableGeneration = nil
                 enhancedKeyboardStatus = enhancedDeviceReady ? .ready : .unavailable
             } else if enhancedKeyboardEnabled,
-               packet.generation == enhancedActiveGeneration {
+               enhancedDeliveryTransport == .usb,
+               generation == enhancedActiveGeneration,
+               usbLightingDelivery.acknowledge(
+                   generation: generation,
+                   protocolVersion: protocolVersion,
+                   at: ProcessInfo.processInfo.systemUptime
+               ) {
                 enhancedKeyboardStatus = .active
             }
         case .agentKey(let slot, let generation):
             guard enhancedKeyboardEnabled,
+                  enhancedDeliveryTransport == .usb,
+                  slot < agentKeySupportedCount,
                   generation == enhancedActiveGeneration else { return }
             routeAgentSelection(at: slot)
         case .diagnostic(let event):
@@ -1984,10 +2022,19 @@ final class AppModel {
     }
 
     private func sendEnhancedSnapshotIfPossible(allowZeroBrightness: Bool = false) {
-        guard enhancedKeyboardEnabled, let sourceSnapshot = canonicalAgentSnapshot else { return }
-        let hasVisibleActivity = sourceSnapshot.slots.contains {
-            $0 != .unassigned && $0 != .idle
-        }
+        guard enhancedKeyboardEnabled else { return }
+        let usesUSBV3 = enhancedDeviceReady &&
+            usbLightingCapability.protocolVersion == LightingPacketV3.version
+        // A managed row with no current tasks is still a valid v3 snapshot.
+        // It remains non-actionable, but records the user's sparse ownership.
+        let emptyLegacy = usesUSBV3 ? try? CodexMicroSnapshot(
+            generation: 0,
+            slots: Array(repeating: .unassigned, count: CodexMicroSnapshot.slotCount)
+        ) : nil
+        guard let sourceSnapshot = canonicalAgentSnapshot ?? emptyLegacy else { return }
+        let hasVisibleActivity = usesUSBV3
+            ? physicalAgentKeySnapshot?.states.contains { $0 != .unassigned && $0 != .idle } == true
+            : sourceSnapshot.slots.contains { $0 != .unassigned && $0 != .idle }
         if enhancedDeviceReady,
            brightnessControl.codexPercent == 0, !hasVisibleActivity,
            !allowZeroBrightness {
@@ -2037,19 +2084,42 @@ final class AppModel {
         _ snapshot: CodexMicroSnapshot,
         features: LightingFeatureFlags
     ) {
+        guard usbLightingCapability.protocolVersion < LightingPacketV3.version ||
+              physicalAgentKeySnapshot != nil else { return }
+        // Keep the desired generation and supervisor even if the very first
+        // write fails. The next tick retries a full snapshot until ACK proves it.
+        enhancedActiveGeneration = snapshot.generation
+        usbLightingDelivery.sentSnapshot(
+            generation: snapshot.generation,
+            protocolVersion: usbLightingCapability.protocolVersion
+        )
+        enhancedDeliveryTransport = .usb
+        enhancedKeyboardStatus = .syncing
+        startEnhancedHeartbeat()
         do {
-            let packet = try LightingPacketV2.snapshot(
-                snapshot,
-                features: features,
-                brightnessLevel: enhancedBrightnessLevel(for: snapshot),
-                activeKeyCount: enhancedActiveKeyCount,
-                triggerKeyPosition: nil
-            )
-            try enhancedKeyboard.send(packet)
-            enhancedActiveGeneration = snapshot.generation
-            enhancedDeliveryTransport = .usb
-            enhancedKeyboardStatus = .syncing
-            startEnhancedHeartbeat()
+            if usbLightingCapability.protocolVersion >= LightingPacketV3.version {
+                guard let physical = physicalAgentKeySnapshot else { return }
+                let versioned = try PhysicalAgentKeySnapshot(
+                    generation: snapshot.generation,
+                    managedMask: physical.managedMask,
+                    states: physical.states,
+                    selectedKey: physical.selectedKey
+                )
+                try enhancedKeyboard.send(try LightingPacketV3.snapshot(
+                    versioned,
+                    features: features,
+                    brightnessLevel: enhancedBrightnessLevel(for: physical)
+                ))
+            } else {
+                let packet = try LightingPacketV2.snapshot(
+                    snapshot,
+                    features: features,
+                    brightnessLevel: enhancedBrightnessLevel(for: snapshot),
+                    activeKeyCount: enhancedActiveKeyCount,
+                    triggerKeyPosition: nil
+                )
+                try enhancedKeyboard.send(packet)
+            }
         } catch {
             enhancedKeyboardStatus = .failed(error.localizedDescription)
         }
@@ -2086,6 +2156,15 @@ final class AppModel {
 
     private func enhancedBrightnessLevel(for snapshot: CodexMicroSnapshot) -> UInt8 {
         let hasVisibleActivity = snapshot.slots.contains {
+            $0 != .unassigned && $0 != .idle
+        }
+        return brightnessControl.protocolLevel(
+            keepingActiveSlotsVisible: hasVisibleActivity
+        )
+    }
+
+    private func enhancedBrightnessLevel(for snapshot: PhysicalAgentKeySnapshot) -> UInt8 {
+        let hasVisibleActivity = snapshot.states.contains {
             $0 != .unassigned && $0 != .idle
         }
         return brightnessControl.protocolLevel(
@@ -3065,7 +3144,11 @@ final class AppModel {
         }
         if enhancedDeliveryTransport == .usb, enhancedDeviceReady {
             let generation = nextEnhancedGeneration()
-            if let packet = try? LightingPacketV2.disable(generation: generation) {
+            if usbLightingCapability.protocolVersion >= LightingPacketV3.version {
+                if let packet = try? LightingPacketV3.disable(generation: generation) {
+                    try? enhancedKeyboard.send(packet)
+                }
+            } else if let packet = try? LightingPacketV2.disable(generation: generation) {
                 try? enhancedKeyboard.send(packet)
             }
         } else if enhancedDeliveryTransport == .bluetooth, bluetoothEnhancedAvailable {
@@ -3199,9 +3282,19 @@ final class AppModel {
                     switch transport {
                     case .usb:
                         guard enhancedDeviceReady else { return }
-                        try enhancedKeyboard.send(try LightingPacketV2.heartbeat(
-                            generation: generation
-                        ))
+                        if usbLightingDelivery.needsSnapshot(at: ProcessInfo.processInfo.systemUptime) {
+                            sendEnhancedSnapshotIfPossible(allowZeroBrightness: true)
+                            continue
+                        }
+                        if usbLightingCapability.protocolVersion >= LightingPacketV3.version {
+                            try enhancedKeyboard.send(try LightingPacketV3.heartbeat(
+                                generation: generation
+                            ))
+                        } else {
+                            try enhancedKeyboard.send(try LightingPacketV2.heartbeat(
+                                generation: generation
+                            ))
+                        }
                     case .bluetooth:
                         /* The HID transport can briefly enter recovering while
                          * rebuilding the same Bluetooth session. Keep the
@@ -3350,14 +3443,16 @@ final class AppModel {
         enhancedBluetoothTransmissionTask = nil
         if sendPacket, enhancedDeliveryTransport == .usb, enhancedDeviceReady {
             let generation = nextEnhancedGeneration()
-            if let packet = try? LightingPacketV2.disable(generation: generation) {
-                do {
-                    try enhancedKeyboard.send(packet)
-                    enhancedDisableGeneration = generation
-                    enhancedKeyboardStatus = .syncing
-                } catch {
-                    enhancedKeyboardStatus = .failed(error.localizedDescription)
+            do {
+                if usbLightingCapability.protocolVersion >= LightingPacketV3.version {
+                    try enhancedKeyboard.send(try LightingPacketV3.disable(generation: generation))
+                } else {
+                    try enhancedKeyboard.send(try LightingPacketV2.disable(generation: generation))
                 }
+                enhancedDisableGeneration = generation
+                enhancedKeyboardStatus = .syncing
+            } catch {
+                enhancedKeyboardStatus = .failed(error.localizedDescription)
             }
         } else if sendPacket, enhancedDeliveryTransport == .bluetooth,
                   bluetoothEnhancedAvailable {
