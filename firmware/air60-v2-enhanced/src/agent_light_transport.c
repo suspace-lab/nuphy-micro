@@ -124,6 +124,7 @@ void agent_light_transport_init(
     memset(transport, 0, sizeof(*transport));
     transport->capability = capability;
     transport->firmware_boot_id = ++next_firmware_boot_id;
+    agent_wire_v3_init(&transport->v3);
     clear_state(&transport->state);
     clear_v2_state(&transport->v2_state);
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
@@ -133,6 +134,7 @@ void agent_light_transport_init(
 }
 
 static void reset_decoder(agent_light_transport_t *transport, const char *reason) {
+    transport->v3.pending = false;
     (void)reason;
     transport->snapshot_pending = false;
     transport->snapshot_fragment = 0;
@@ -155,6 +157,7 @@ static void reset_decoder(agent_light_transport_t *transport, const char *reason
 }
 
 void agent_light_release(agent_light_transport_t *transport) {
+    agent_wire_v3_init(&transport->v3);
     clear_state(&transport->state);
     clear_v2_state(&transport->v2_state);
     transport->v2_supported = false;
@@ -391,6 +394,17 @@ static bool handle_v2_logical(
     if (transport->v2_frame_pending) {
         transport->v2_frame_deadline = now + part_timeout_ms(transport);
         if (transport->v2_frame_kind == 0u) {
+            if (logical == 119u || logical == 121u || logical == 122u) {
+                reset_v2_frame(transport);
+                agent_wire_v3_begin(&transport->v3, logical, now);
+                renew_wire(transport, now);
+                return true;
+            }
+            if (transport->v3.claimed && logical != AGENT_WIRE_V2_TYPE_HELLO) {
+                reset_v2_frame(transport);
+                reject_packet(transport, AGENT_REJECT_UNKNOWN_LOGICAL);
+                return true;
+            }
             if (logical < AGENT_WIRE_V2_RESERVED_FIRST + 1u ||
                 logical > AGENT_WIRE_V2_TYPE_HEARTBEAT) {
                 reset_v2_frame(transport);
@@ -400,6 +414,9 @@ static bool handle_v2_logical(
             transport->v2_frame_kind = logical - AGENT_WIRE_V2_RESERVED_FIRST;
             switch (logical) {
             case AGENT_WIRE_V2_TYPE_HELLO:
+                /* An old/new App starts with v2 HELLO. Retire any old v3
+                 * epoch so its unknown generation cannot block negotiation. */
+                agent_wire_v3_init(&transport->v3);
                 /* HELLO is the ownership handoff from the compact/legacy
                  * decoder. Drop any half-frame and stale four-state overlay,
                  * but keep the last atomically committed v2 state rendering
@@ -507,6 +524,25 @@ static bool handle_v2_logical(
 }
 
 static void handle_logical(agent_light_transport_t *transport, uint8_t logical, uint32_t now) {
+    if (transport->v3.pending) {
+        if (logical == 126u) {
+            transport->v3.pending = false;
+        } else {
+            int8_t result = agent_wire_v3_feed(&transport->v3, logical, now);
+            if (result < 0) reject_packet(transport, AGENT_REJECT_SNAPSHOT_CRC);
+            else renew_wire(transport, now);
+            if (result > 0) {
+                clear_state(&transport->state);
+                clear_v2_state(&transport->v2_state);
+                transport->v2_authoritative = false;
+                transport->v2_supported = true;
+                transport->accepted_packets++;
+                if (transport->v3.packet[2] == 3u) record_commit(transport, now, AGENT_COMMIT_RELEASE);
+                else record_commit(transport, now, AGENT_COMMIT_V3_STATE);
+            }
+            return;
+        }
+    }
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
     if (transport->diagnostic_step == 1) {
         uint8_t kind = logical >> 4;
@@ -566,6 +602,7 @@ static void handle_logical(agent_light_transport_t *transport, uint8_t logical, 
     }
 #endif
     if (handle_v2_logical(transport, logical, now)) return;
+    if (transport->v3.claimed) return;
     if (transport->metadata_step == 1) {
         uint8_t count = (logical & 0x0fu) + 1u;
         if ((logical & 0x60u) != 0 || count > AGENT_LIGHT_KEY_COUNT) {
@@ -889,6 +926,14 @@ void agent_light_feed_raw_byte(
 
 bool agent_light_tick(agent_light_transport_t *transport, uint32_t now) {
     bool released = false;
+    if (transport->v3.pending && deadline_reached(now, transport->v3.deadline)) {
+        transport->v3.pending = false;
+        reject_packet(transport, AGENT_REJECT_SNAPSHOT_TIMEOUT);
+    }
+    if (nuphybar_v3_tick(&transport->v3.state, now)) {
+        released = true;
+        transport->state_expirations++;
+    }
     if (transport->snapshot_pending && deadline_reached(now, transport->snapshot_deadline)) {
         reset_decoder(transport, "snapshot-timeout");
         reject_packet(transport, AGENT_REJECT_SNAPSHOT_TIMEOUT);

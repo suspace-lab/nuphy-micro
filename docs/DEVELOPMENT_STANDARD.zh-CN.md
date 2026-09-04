@@ -35,7 +35,7 @@
 - Codex Micro snapshot 是六槽/selected 状态的权威；App 可以裁剪产品可见范围，但不能凭 UI 状态反推设备状态。
 - Codex Micro 重建映射时的 live 六槽全空窗口不是 release；在已有 assigned snapshot 时必须保留上一份状态。部分 `unassigned` 与 source 的 `nil` 断开仍是权威清除边界。
 - USB enhanced 路径以协商版本下已接受的 Lighting Protocol v2/v3 snapshot 为权威；v3 的物理十键与 sparse managed mask 定义见 [`LIGHTING_PROTOCOL_V3.zh-CN.md`](LIGHTING_PROTOCOL_V3.zh-CN.md)。
-- Bluetooth enhanced 路径以固件已原子提交的 Agent Wire metadata + snapshot 为权威。
+- Bluetooth enhanced 的 v2 路径以固件已原子提交的 metadata + snapshot 为权威；协商后的 v3 以完整物理十键 packet（含 managedMask、generation、features）的原子提交为权威，见 [BLE v3](BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md)。
 - 输入接管必须直接读取已提交的协议状态，禁止读取 RGB 渲染缓存、UI 展示值或 legacy 状态的副作用。
 
 任何新增缓存必须说明：写入者、失效条件、重连后的初值以及与权威状态不一致时的处理方式。

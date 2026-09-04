@@ -78,6 +78,14 @@ static uint8_t pending_ble_usage_queue[NUPHYBAR_BLE_USAGE_QUEUE_SIZE];
 static uint8_t pending_ble_usage_count;
 static uint8_t pending_ble_usage_index;
 static bool pending_ble_usage_gap;
+static uint8_t chord_masks[13];
+static uint8_t chord_index;
+static uint8_t chord_held;
+static bool chord_active;
+static uint32_t chord_deadline;
+static uint16_t chord_sequence;
+static uint32_t ble_v3_input_generation;
+static bool ble_v3_was_active;
 /* A normal keyboard usage (Agent Key, disable ACK, or the legacy diagnostic
  * marker) must not cancel a framed control/diagnostic response. Keep one
  * latest ordinary usage to emit after that frame drains. These usages are
@@ -459,7 +467,18 @@ static void release_ble_usage(void) {
     pending_ble_usage = 0;
 }
 
+static void cancel_ble_chord(void) {
+    if (chord_held) {
+        for (uint8_t bit = 0; bit < 8; bit++)
+            if (chord_held & (1u << bit)) del_key(0x9Du + bit);
+        send_keyboard_report();
+    }
+    chord_held = 0;
+    chord_active = false;
+}
+
 static void cancel_ble_usage_queue(void) {
+    cancel_ble_chord();
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
     if (diagnostic_queue_kind != DIAGNOSTIC_QUEUE_NONE) {
         agent_light_transport.dropped_diagnostic_frames++;
@@ -516,6 +535,7 @@ static void begin_ble_usage(uint8_t usage) {
 }
 
 static void queue_ble_usage(uint8_t usage) {
+    if (chord_active) return;
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
     if (diagnostic_queue_kind != DIAGNOSTIC_QUEUE_NONE ||
         diagnostic_receipt_pending) {
@@ -572,9 +592,10 @@ static bool queue_ble_control_symbols(
 
 static void note_control_commit_receipt(void) {
     uint8_t kind = (uint8_t)agent_light_transport.last_commit_kind;
+    if (kind == AGENT_COMMIT_V3_STATE && agent_light_transport.v3.state.mode != NUPHYBAR_ACTIVE) return;
     if (!agent_light_transport.v2_supported ||
         (kind != AGENT_COMMIT_V2_CONFIGURATION &&
-        kind != AGENT_COMMIT_V2_SNAPSHOT)
+        kind != AGENT_COMMIT_V2_SNAPSHOT && kind != AGENT_COMMIT_V3_STATE)
     )
         return;
 
@@ -585,7 +606,7 @@ static void note_control_commit_receipt(void) {
          sequence == control_queued_receipt_sequence))
         return;
 
-    uint16_t digest = kind == AGENT_COMMIT_V2_CONFIGURATION
+    uint16_t digest = kind == AGENT_COMMIT_V3_STATE ? agent_light_transport.v3.digest : kind == AGENT_COMMIT_V2_CONFIGURATION
         ? agent_light_v2_configuration_digest(&agent_light_transport.v2_state)
         : agent_light_v2_state_digest(&agent_light_transport.v2_state);
     if (!control_receipt_pending) {
@@ -612,9 +633,10 @@ static void note_control_commit_receipt(void) {
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
 static void note_diagnostic_commit_receipt(void) {
     uint8_t kind = (uint8_t)agent_light_transport.last_commit_kind;
+    if (kind == AGENT_COMMIT_V3_STATE && agent_light_transport.v3.state.mode != NUPHYBAR_ACTIVE) return;
     if (!agent_light_transport.v2_supported ||
         (kind != AGENT_COMMIT_V2_CONFIGURATION &&
-         kind != AGENT_COMMIT_V2_SNAPSHOT))
+         kind != AGENT_COMMIT_V2_SNAPSHOT && kind != AGENT_COMMIT_V3_STATE))
         return;
 
     uint32_t sequence = agent_light_transport.commit_sequence;
@@ -626,7 +648,7 @@ static void note_diagnostic_commit_receipt(void) {
          sequence == diagnostic_queued_receipt_sequence))
         return;
 
-    uint16_t digest = kind == AGENT_COMMIT_V2_CONFIGURATION
+    uint16_t digest = kind == AGENT_COMMIT_V3_STATE ? agent_light_transport.v3.digest : kind == AGENT_COMMIT_V2_CONFIGURATION
         ? agent_light_v2_configuration_digest(&agent_light_transport.v2_state)
         : agent_light_v2_state_digest(&agent_light_transport.v2_state);
     if (!diagnostic_receipt_pending) {
@@ -729,6 +751,7 @@ static void queue_ble_active_ack_with_battery(bool queue_hello) {
 
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
 static void service_agent_diagnostics(uint32_t now) {
+    if (chord_active) return;
     if (agent_light_transport.diagnostic_abort_requested) {
         /* END is acknowledged only after the previous diagnostic queue has
          * actually been preempted. Echoing its nonce in HELLO gives the host a
@@ -842,6 +865,25 @@ static void service_agent_diagnostics(uint32_t now) {
 
 static void service_ble_usage(void) {
     uint32_t now = timer_read32();
+    if (chord_active && (dev_info.link_mode == LINK_USB || dev_info.rf_state != RF_CONNECT))
+        cancel_ble_chord();
+    if (chord_active) {
+        if ((int32_t)(now - chord_deadline) < 0) return;
+        if (chord_held) {
+            for (uint8_t bit = 0; bit < 8; bit++)
+                if (chord_held & (1u << bit)) del_key(0x9Du + bit);
+            send_keyboard_report();
+            chord_held = 0;
+            chord_deadline = now + 15u;
+        } else if (chord_index < 13u) {
+            chord_held = chord_masks[chord_index++];
+            for (uint8_t bit = 0; bit < 8; bit++)
+                if (chord_held & (1u << bit)) add_key(0x9Du + bit);
+            send_keyboard_report();
+            chord_deadline = now + 40u;
+        } else chord_active = false;
+        return;
+    }
     if (pending_ble_usage && (int32_t)(now - pending_ble_usage_deadline) >= 0) {
         release_ble_usage();
         if (pending_ble_usage_index < pending_ble_usage_count) {
@@ -852,7 +894,8 @@ static void service_ble_usage(void) {
                     ? NUPHYBAR_BLE_USAGE_GAP_MS
                     : NUPHYBAR_DIAGNOSTIC_USAGE_GAP_MS);
 #else
-                pending_ble_usage_deadline = now + NUPHYBAR_BLE_USAGE_GAP_MS;
+                pending_ble_usage_deadline = now + (control_frame_active
+                    ? NUPHYBAR_CONTROL_USAGE_GAP_MS : NUPHYBAR_BLE_USAGE_GAP_MS);
 #endif
         } else {
             bool drained_framed_queue = false;
@@ -906,13 +949,15 @@ static void service_ble_usage(void) {
         else
             begin_ble_usage_with_hold(usage, NUPHYBAR_DIAGNOSTIC_USAGE_HOLD_MS);
 #else
-        begin_ble_usage(usage);
+        begin_ble_usage_with_hold(usage, control_frame_active
+            ? NUPHYBAR_CONTROL_USAGE_HOLD_MS : NUPHYBAR_BLE_USAGE_HOLD_MS);
 #endif
     }
 }
 
 #if !NUPHYBAR_DIAGNOSTICS_ENABLE
 static void service_ble_control(void) {
+    if (chord_active) return;
     if (pending_ble_usage || pending_ble_usage_count || pending_ble_usage_gap ||
         control_frame_active)
         return;
@@ -1014,6 +1059,18 @@ static int8_t physical_slot(uint16_t keycode, const keyrecord_t *record) {
 
 static void send_agent_key(uint8_t slot) {
     if (dev_info.link_mode != LINK_USB) {
+        if (agent_light_transport.v3.state.mode == NUPHYBAR_ACTIVE) {
+            cancel_ble_usage_queue();
+            for (uint8_t index = 0; index < 6u; index++)
+                if (keyboard_report->keys[index]) return;
+            agent_wire_v3_event(slot, agent_light_transport.v3.state.generation,
+                                ++chord_sequence, agent_light_transport.firmware_boot_id, chord_masks);
+            chord_index = 0;
+            chord_active = true;
+            chord_deadline = timer_read32();
+            return;
+        }
+        if (slot >= NUPHYBAR_SLOT_COUNT) return;
         queue_ble_agent_key((uint8_t)(NUPHYBAR_BLE_AGENT_USAGE_BASE + slot));
         return;
     }
@@ -1036,6 +1093,9 @@ static void send_agent_key(uint8_t slot) {
 
 static bool slot_is_controlled(uint8_t slot) {
     if (dev_info.link_mode != LINK_USB) {
+        nuphybar_v3_tick(&agent_light_transport.v3.state, timer_read32());
+        if (agent_light_transport.v3.claimed && agent_light_transport.v3.state.has_generation)
+            return nuphybar_v3_key_actionable(&agent_light_transport.v3.state, slot);
         /* V2 is the production authority even in diagnostics-off builds. Do
          * not gate this branch on the diagnostics capability bit: the minimal
          * always-compiled control plane still provides HELLO and commit
@@ -1069,6 +1129,14 @@ static bool slot_is_controlled(uint8_t slot) {
         slot < nuphybar_state.active_key_count &&
         slot < NUPHYBAR_SLOT_COUNT &&
         nuphybar_state.slots[slot] != NUPHYBAR_UNASSIGNED;
+}
+
+static bool ordinary_key_is_down(void) {
+    for (uint8_t index = 0; index < 6u; index++) {
+        uint8_t key = keyboard_report->keys[index];
+        if (key && (key < 0x87u || key > 0xA4u)) return true;
+    }
+    return false;
 }
 
 static void fail_open_slot_hold(void) {
@@ -1193,6 +1261,8 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
 
 bool pre_process_record_user(uint16_t keycode, keyrecord_t *record) {
     ensure_initialized();
+    // Never consume boot-report slots or delay ordinary input during a chord.
+    if (record->event.pressed && chord_active) cancel_ble_chord();
     int8_t slot = physical_slot(keycode, record);
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
     if (slot >= 0 && record->event.pressed && dev_info.link_mode != LINK_USB)
@@ -1212,7 +1282,8 @@ bool pre_process_record_user(uint16_t keycode, keyrecord_t *record) {
         slot_hold_mode = SLOT_HOLD_PASSTHROUGH;
     }
     if (record->event.pressed && slot >= 0 &&
-        slot_hold_mode == SLOT_HOLD_IDLE && slot_is_controlled((uint8_t)slot)) {
+        slot_hold_mode == SLOT_HOLD_IDLE && slot_is_controlled((uint8_t)slot) &&
+        !(agent_light_transport.v3.claimed && ordinary_key_is_down())) {
         held_slot = (uint8_t)slot;
         held_slot_keycode = keycode;
         held_slot_deadline = timer_read32() + NUPHYBAR_LONG_PRESS_MS;
@@ -1302,12 +1373,32 @@ void housekeeping_task_user(void) {
             bool was_v2_authoritative =
                 agent_light_v2_authoritative(&agent_light_transport);
             bool was_v2_supported = agent_light_transport.v2_supported;
+            bool was_v3_active = ble_v3_was_active;
             uint32_t old_generation = nuphybar_state.generation;
             bool old_has_generation = nuphybar_state.has_generation;
             extern uint8_t nuphybar_rf_led_raw(void);
             agent_light_feed_raw_byte(
                 &agent_light_transport, nuphybar_rf_led_raw(), now);
             bool agent_released = agent_light_tick(&agent_light_transport, now);
+            ble_v3_was_active = agent_light_transport.v3.state.mode == NUPHYBAR_ACTIVE;
+            if (was_v3_active && agent_light_transport.v3.state.mode != NUPHYBAR_ACTIVE) {
+                cancel_ble_usage_queue();
+#if NUPHYBAR_DIAGNOSTICS_ENABLE
+                clear_diagnostic_receipt_state();
+#else
+                reset_ble_control_session();
+#endif
+            }
+            if (agent_light_transport.v3.state.generation != ble_v3_input_generation ||
+                (agent_light_transport.v3.claimed && agent_light_transport.v3.state.mode != NUPHYBAR_ACTIVE)) {
+                ble_v3_input_generation = agent_light_transport.v3.state.generation;
+                if (agent_light_transport.v3.state.mode == NUPHYBAR_ACTIVE) {
+                    nuphybar_fail_open(&nuphybar_state);
+                    nuphybar_ble_init(&nuphybar_ble_receiver);
+                }
+                fail_open_slot_hold();
+                cancel_ble_chord();
+            }
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
             persist_ble_session_summary();
             note_diagnostic_commit_receipt();
@@ -1333,8 +1424,9 @@ void housekeeping_task_user(void) {
                  * make an unrelated later frame look valid. */
                 nuphybar_ble_init(&nuphybar_ble_receiver);
             }
-            if ((was_v2_authoritative && !v2_authoritative) ||
-                (was_v2_supported && !agent_light_transport.v2_supported)) {
+            if (((was_v2_authoritative && !v2_authoritative) ||
+                (was_v2_supported && !agent_light_transport.v2_supported)) &&
+                agent_light_transport.v3.state.mode != NUPHYBAR_ACTIVE) {
                 /* This covers both an explicit v2 RELEASE and the v2 state
                  * lease expiring while capability remains negotiated. A
                  * release can also arrive before the first v2 snapshot, so
@@ -1352,9 +1444,11 @@ void housekeeping_task_user(void) {
                 clear_diagnostic_receipt_state();
 #endif
             }
-            nuphybar_ble_observe(
-                &nuphybar_ble_receiver, &nuphybar_state, dev_info.rf_led, now);
-            nuphybar_ble_tick(&nuphybar_ble_receiver, &nuphybar_state, now);
+            if (!agent_light_transport.v3.claimed) {
+                nuphybar_ble_observe(
+                    &nuphybar_ble_receiver, &nuphybar_state, dev_info.rf_led, now);
+                nuphybar_ble_tick(&nuphybar_ble_receiver, &nuphybar_state, now);
+            }
             bool compact_committed = nuphybar_state.has_generation &&
                 (!old_has_generation || old_generation != nuphybar_state.generation);
             bool compact_claimed = compact_committed &&
@@ -1452,6 +1546,7 @@ void housekeeping_task_user(void) {
     render_enhancement();
     if ((nuphybar_state.mode == NUPHYBAR_ACTIVE ||
          nuphybar_v3_state.mode == NUPHYBAR_ACTIVE ||
+         agent_light_transport.v3.state.mode == NUPHYBAR_ACTIVE ||
          agent_light_transport.state.synced ||
          agent_light_v2_authoritative(&agent_light_transport) || left_battery_held) &&
         timer_elapsed32(last_enhanced_led_flush) >= 16u) {
@@ -1498,15 +1593,16 @@ static void render_enhancement(void) {
     if (nuphybar_v3_tick(&nuphybar_v3_state, timer_read32())) fail_open_slot_hold();
     if (left_battery_held) render_left_battery();
     uint32_t now = timer_read32();
-    if (dev_info.link_mode == LINK_USB &&
-        nuphybar_v3_state.mode == NUPHYBAR_ACTIVE) {
+    const nuphybar_v3_state_t *physical_state = dev_info.link_mode == LINK_USB
+        ? &nuphybar_v3_state : &agent_light_transport.v3.state;
+    if (physical_state->mode == NUPHYBAR_ACTIVE) {
         nuphybar_rgb_t color;
         for (uint8_t key = 0; key < NUPHYBAR_V3_KEY_COUNT; key++) {
-            if ((nuphybar_v3_state.features & NUPHYBAR_FEATURE_SLOT_LIGHTS) == 0) break;
-            if (!nuphybar_v3_key_managed(&nuphybar_v3_state, key)) continue;
+            if ((physical_state->features & NUPHYBAR_FEATURE_SLOT_LIGHTS) == 0) break;
+            if (!nuphybar_v3_key_managed(physical_state, key)) continue;
             uint8_t led = g_led_config.matrix_co[1][key + 1];
             if (led == NO_LED) continue;
-            if (nuphybar_v3_key_color(&nuphybar_v3_state, key, now, &color)) {
+            if (nuphybar_v3_key_color(physical_state, key, now, &color)) {
                 rgb_matrix_set_color(led, color.red, color.green, color.blue);
             } else {
                 /* Managed but currently unassigned is deliberately dark;
@@ -1516,7 +1612,7 @@ static void render_enhancement(void) {
         }
         for (uint8_t pixel = 0; pixel < 5; pixel++) {
             if (nuphybar_v3_status_color(
-                    &nuphybar_v3_state, pixel, now, &color)) {
+                    physical_state, pixel, now, &color)) {
                 uint8_t level = side_light <= 5 ? side_light_table[side_light] : 255;
                 nuphybar_apply_stock_side_brightness(&color, level);
                 rgb_matrix_set_color(status_leds[pixel], color.red, color.green, color.blue);

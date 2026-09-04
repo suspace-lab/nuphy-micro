@@ -1,73 +1,151 @@
-# BLE 十键实施进度
+# BLE 十键运行链路（候选）
 
-## 当前：事件编解码基础，未启用运行链路
+## 状态与兼容性
 
-USB 十键已见 [Lighting v3](LIGHTING_PROTOCOL_V3.zh-CN.md)。本轮增加 Swift/C 共用的
-framed Agent Key 编解码与主机接受策略；固件尚不发送该帧，App 显式忽略该类型。
-不增加 HELLO 能力声明，不改变生产 BLE v2 六键行为，也不表示 BLE 十键已可用。
+已接通 App → BLE 分帧 → 固件原子状态 → 提交回执 → 十键事件路由。USB v3 见
+[Lighting Protocol v3](LIGHTING_PROTOCOL_V3.zh-CN.md)。本版本是构建/自动测试验证的候选，
+尚未刷写或实机验证，不能将以下协议时序当作实测延迟。
 
-## 编码分配与事件语义
+- App 始终用既有 v2 HELLO 启动；无任务时也能发现能力。
+- schema 1 HELLO 的第九个 payload byte：bit 0=v2、bit 1=诊断、bit 2=BLE v3。
+  diagnostics-on/off 都声明 bit 2。没有第九字节、没有 bit 2 或未知 schema，不发送 v3。
+- HID 层独立保存本会话 capability；每个 v3 原始输出符号都校验会话 token。
+  即使 App 异步观察到旧 HELLO，也不能把旧帧尾部发往重连后的未协商设备。
+- v3 断连/恢复后重新握手；旧 enhanced 固件继续六键 v2，不回退 compact/legacy 生产路径。
+- 接收到合法 v3 快照后才改变物理输入/渲染归属；半包期间保留旧状态。
+  v3 会话拒绝旧 v2 snapshot/config/heartbeat/release；v2 HELLO 是明确的重新握手边界，
+  会清除旧 v3 generation，以支持 App 独立重启或旧 App 重新连接。
 
-现有 raw usage 分配：`0x87...0x8C` 为六键事件，`0x8D...0x96` 为电量 digits，
-`0x97...0x9B` 为 ACK，`0x9C` 为 key-path probe，`0x9D...0xA4` 为帧符号。
-禁止用 `0x87 + keyIndex` 表示第 7～10 键；descriptor 无需扩展。
+## 下行：状态、心跳、释放
 
-复用 schema 1 控制帧，同步符号 `7,0,7,0`；既有 type 1...6 含义不变，新增
-type 7 `agentKeyV3`。nonce 固定 0，payload 固定 9 bytes，多字节小端：
+旧 idle logical 0...111 属于 legacy，112...127 在 v2 中用于 marker/type/CRC。
+v2 的既有 type 113...118 不变，126 是 marker，127 是 FULL 重复电平 spacer。
+新增 type 119/121/122 仅在 marker 后解释；不能靠“旧 parser 拒绝 header”保证后续
+payload 无副作用，所以必须先验证 HELLO，禁止试探性发送。
 
-| payload offset | 内容 |
+| 帧 | logical 序列 |
 | --- | --- |
-| 0 | key，0...9（键帽 1...9、0） |
-| 1...4 | 已提交 snapshot generation，UInt32 |
-| 5...6 | 全键共享 eventSequence，UInt16；每次真实长按事件递增，重发不递增 |
-| 7...8 | firmwareBootID，UInt16 |
+| snapshot | 126,119 + 27 个 6-bit fragment + 120 |
+| heartbeat | 126,121 + 7 个 6-bit fragment + 120 |
+| disable | 126,122 + 7 个 6-bit fragment + 120 |
 
-外帧 CRC8 覆盖 schema/type/length/nonce/payload，poly `0x07`、initial 0。
-每字节使用既有三个 3-bit symbol，共 46 symbols；每个 usage 后有 release gap。
-不得与其他 framed response 交织 payload。按当前控制符号的 40ms hold + 15ms gap
-估算，仅完整帧回传就约需 2.5 秒（还不含 500ms 长按和排队），不适合直接作为正式
-交互延迟。此版本是完整关联字段的参考 codec，接线前必须评估紧凑事件承载/更快符号时序，
-不能为提速删除映射关联与去重约束；时序仍须实机验证。
+fragment 为 little-endian 位序，值 0...63，末片只有低 4 bit 可用。FULL 相邻同值插入
+127，固件忽略 spacer、不消耗 fragment。SAFE 沿用全局 phase 的 5 个物理 symbol 编码。
+Caps Lock bit 1 始终合并真实锁灯状态，不作为协议数据。
 
-Swift/C 共享完整 byte golden vector（不含同步符号）：
+snapshot 承载完整 20-byte LightingPacketV3，固定 lease=20 秒；managedMask、十个六态、
+selected、brightness、features、generation、aggregate 与 CRC8 均原样校验。不另设可分离
+metadata，因此稀疏接管与任务状态一起原子提交。
+
+heartbeat/disable 的 compact payload 是 generation UInt32 LE + CRC8；CRC 覆盖
+[type,generation 四字节]，poly 0x07、initial 0。固件重建合法控制包后使用同一 v3 状态机。
+heartbeat 必须匹配 active generation；到期不能复活，恢复必须使用更新 generation 的 snapshot。
+disable 同样使用更新 generation。UInt32 序列比较和 deadline 均允许回绕。
+
+每片间隔超时 1 秒；半包、非法 padding、CRC、状态、selected、顺序/终止错误不提交、不续租。
+新 marker 可重新开始帧。20 秒 state lease 与 6 秒 wire fast-poll lease 分离。
+
+### 提交证明
+
+沿用常驻 COMMIT_RECEIPT（诊断开关不影响），kind=9 表示 v3 state proof：
+digest 为最近接受的完整 20-byte snapshot 的 CRC16-CCITT（poly 0x1021、initial 0xFFFF）。
+每次接受 snapshot 或有效 heartbeat 增加 commitSequence，并以当前 snapshot digest 回传。
+控制包不替换 snapshot digest。事件不续租也不改变状态。
+
+App 只接受匹配 kind、digest 和严格更新的 UInt32 commitSequence；不把 SetReport 成功、
+电量 ACK 或旧六态投影当成十键 proof。发送新快照立即失效旧 proof；收到证明才显示已同步。
+超过 20 秒无证明重新发完整快照，正常每轮 3 秒 supervisor 后发送 compact heartbeat。
+传输任务和 supervisor 独立，状态变化不重启 supervisor；排队更新合并到最新值。
+
+固件在 v3 expiry/release/握手/断连时清掉旧回执意图，不允许过期状态的排队回执继续充当证明。
+事件抢占的 HELLO/receipt 则保留意图，从完整同步头重发。
+
+共享 snapshot golden vector（20 秒 lease）：
 
 ```text
-01 07 09 00 09 78 56 34 12 FE FF CD AB 5F
+A5 03 01 BF 07 00 00 00 09 04 02 00 00 20 05 02 14 0A 00 DF
+CRC16 = B6E0
 ```
 
-输入接受必须同时满足：已协商 BLE v3、task switching 开启、存在当前已证明且仍有效的
-snapshot、boot 和 generation 匹配、该键 managed 且非 unassigned。seq 相对上一已接受
-事件的无符号距离须为 `1...32767`；重复、旧值和恰好半圈拒绝。拒绝不得推进水位。
-该过滤器仅防意外重放，不是密码学认证。调用方必须在断连或经验证的重启后重建过滤器，
-snapshot 换代不重建；租约失效或等待新 snapshot proof 时传入 nil。
+## 上行：低延迟十键事件
 
-事件不提交灯效、不续租、不改变 generation。CRC 错误、半包、普通键中断、超时沿用
-已有 framed decoder 的 fail-closed 行为。BLE v2 继续使用原六键 usage 与 400ms 去重。
+旧 raw usage 保持不变：0x87...0x8C 六键、0x8D...0x96 电量、
+0x97...0x9B ACK、0x9C probe、0x9D...0xA4 保留帧符号。
+新事件只用最后八个 usage，不扩展 descriptor，不发送普通字符。
 
-## 后续接线顺序
+将这八个 usage 看作 8-bit mask。按整数升序枚举 popcount 为 2...6 的 mask：
+rank 0...127 表示七位数据，rank 128 表示 START，其余非法。
+同一报告中的 usage 无序、互不重复、最多六个；排列顺序不影响解码。
+这与旧单个符号报告明确区分，且相邻报告间有 release gap。
 
-1. 定义紧凑十键下行 snapshot/heartbeat/release，含稀疏 mask、generation、CRC 与
-   canonical digest；计算 SAFE 最坏发送时长，据此确定分片超时与租约，不能直接套用 USB 时序。
-2. 实现固件原子提交、输入/渲染 ownership、有效期与断连释放；维持旧 v2 路径独立。
-3. 接入生产及诊断构建的 snapshot receipt、能力协商和事件高优先队列。低优先帧若被中断，
-   须恢复其发送意图并明确重新同步边界；事件记录有界，禁止无界排队。
-4. App 仅在能力确认后使用十键，并以 receipt 证明当前映射；接入本轮过滤器、恢复和 UI 状态。
-5. 两端自动测试、完整固件构建后，再经独立授权刷写并验证 SAFE/FULL、Caps Lock、
-   长按延迟、换位、重连、TTL、电量与诊断抢占矩阵。
+payload 固定 10 bytes：
 
-本阶段没有刷写或实机验证。
+| offset | 内容 |
+| --- | --- |
+| 0 | 物理 key 0...9（键帽 1...9、0） |
+| 1...4 | snapshot generation UInt32 LE |
+| 5...6 | 全键共享 eventSequence UInt16 LE，每次真实长按递增 |
+| 7...8 | firmwareBootID UInt16 LE |
+| 9 | 前九字节 CRC8，poly 0x07、initial 0 |
 
-## 2026-09-04 构建验证
+START 后按 little-endian 位序发送 12 个七位数据 chord，最后仅低 3 bit 有效。
+共 13 个报告，每个 hold=40ms、gap=15ms。收到重复的同一 held report 不重复收片，
+release 后才允许下一片；250ms 片间超时、CRC、非法 padding、普通键中断均 fail closed。
+缓冲区有界，不把失败片段传给旧 diagnostic decoder。收到完整事件后转换为既有 type 7
+内部事件模型，再经过 boot/generation/managed/actionable/proof/序号校验。
 
-- `swift test`：267 项通过（其中十键往返测试包含 10 组参数）。
-- `swift build -c release`：通过。
-- `firmware/air60-v2-enhanced/test.sh`：协议 v2/v3、诊断与控制面 on/off 通过。
-- QMK diagnostics off/on 完整构建通过，固定上游构建后工作区干净。
-- `git diff --check`：通过。未打包替换正在运行的 App，未刷写键盘。
+共享事件 payload 与 mask golden：
 
-产物位于忽略的 `firmware/air60-v2-enhanced/build/`，仅用于构建验证：
+```text
+payload: 09 78 56 34 12 FE FF CD AB B8
+masks:   8A 0E 78 61 29 2A 4A 89 89 55 5F 6A 0A
+```
+
+事件优先级高于 HELLO/receipt/诊断；只保留当前一个 chord 帧，不建立无界交互队列。
+普通键按下会中断 chord，防止占用普通键的报告槽；已有普通键按住时不接管新数字键。
+断连、模式切换、映射 generation 变化、release/TTL 同样取消剩余 chord。
+App 对同一连接维护 UInt16 序号水位，要求距离 1...32767，拒绝重复、旧值及半圈；
+映射换代不清水位，断连/经验证的重启才清。此机制防意外重放，不提供密码学认证。
+
+### 时序预算（非实测）
+
+| 路径 | 发送时序预算 |
+| --- | --- |
+| 旧 46-symbol 事件 | 约 2.5 秒 |
+| 新 13-chord 事件 | 最后数据报告约 660ms，释放完成约 700ms，约减少 72% |
+| v3 snapshot FULL | 30 logical 基础 900ms；含重复 spacer 最多约 1.8 秒 |
+| v3 snapshot SAFE | 150 × 60ms = 9 秒 |
+| v3 heartbeat/disable SAFE | 50 × 60ms = 3 秒 |
+
+冷链路另加 450ms LONG WAKE + 50ms guard。长按阈值仍为 500ms，不包含在事件回传预算内。
+本阶段 v3 使用 latest-wins 全快照而非 delta；SAFE 状态更新较慢，但不再使用六槽投影，
+也不以缩短未验证的射频间隔换取数字上的延迟。无线调度/报告组合转发必须实机验收。
+
+## 验证边界
+
+已覆盖：Swift/C golden、十键、稀疏 mask、FULL/SAFE/Caps、CRC/半包/超时、重复、
+generation/sequence 回绕、租约过期不能被 heartbeat 复活、旧 v2 RELEASE 隔离、
+旧 HELLO 重新接管、能力缺失与 HID token 失效、报告顺序变化及普通输入中断。
+
+完整 schema 1 State/Render capture 仍不能表达 v3 sparse mask，App 在 v3 会话禁用该入口；
+kind=9 的 canonical digest 是提交证明，不冒充完整渲染诊断。USB v3 行为保持不变。
+
+上线前需独立授权刷写 Air60 V2 ANSI，验证：SAFE/FULL、短按/长按、0 键、普通键并发、
+事件抢占回执恢复、持续运行、换位、断连、Mac/键盘重启、睡眠和 TTL fail-open；
+记录实际延迟及官方恢复镜像。当前没有执行刷写。
+
+## 2026-09-04 验证记录
+
+- `swift test`：272 项通过，包含十键参数化回传、HID 会话 token、FULL/SAFE 与提交证明测试。
+- `swift build -c release`：全部产品通过。
+- `script/build_app.sh`：Release App、hook bridge 和签名校验通过，产物为 `dist/NuphyMicro.app`。
+- `firmware/air60-v2-enhanced/test.sh`：原协议与新增 BLE v3 测试全部通过，新增 transport 测试在诊断 on/off 下各执行一次。
+- QMK diagnostics off/on 完整构建通过，固定上游 `f1856912d603800eaca227ae2e1c5c8548fdf261`；构建后上游工作区干净。
+- `git diff --check`、测试脚本语法检查通过。未启动替换正在运行的 App，未刷写或实机测量。
+
+以下产物仅保存在忽略的 `firmware/air60-v2-enhanced/build/`：
 
 | 文件 | 字节数 | source build ID | SHA-256 |
 | --- | --- | --- | --- |
-| `NuphyMicro-Air60-V2-enhanced-ble-event-codec.bin` | 74464 | `13bc34fa` | `04e7395941b1f27207c1455d4c2b5bfd484411442bca3ebe2849b4bab6020888` |
-| `NuphyMicro-Air60-V2-enhanced-ble-event-codec-diagnostics.bin` | 84416 | `5a0bed4e` | `52899a33adcbb9f937f5428b9d1e00694cee16cfec8b47cb5131d4553e8101e4` |
+| `NuphyMicro-Air60-V2-enhanced-ble-v3.bin` | 76004 | `7e0b2699` | `dd46397eaa8a878db772bef0107503a4f3127d6228dfe770d1b8c457c1651e10` |
+| `NuphyMicro-Air60-V2-enhanced-ble-v3-diagnostics.bin` | 86056 | `8bdc81ce` | `fd297e95a86da2f1a67f55bb0f454f24d1b256176f95c12d6e2771541399b8b5` |

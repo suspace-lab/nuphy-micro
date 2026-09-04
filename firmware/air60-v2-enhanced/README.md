@@ -30,7 +30,10 @@ vector and remaining BLE/diagnostic boundaries are specified in
 Malformed v3 packets preserve the previous snapshot without renewing its lease;
 disable, link changes and TTL expire its ownership normally.
 
-Bluetooth first discovers
+The negotiated Bluetooth ten-key v3 candidate uses atomic sparse snapshots,
+20-second leases, digest receipts and 13-chord input events. See the
+[BLE v3 specification](../../docs/BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md).
+It has not been flashed or hardware-validated. For v2 compatibility, Bluetooth first discovers
 the Agent Wire v2 capability in both production and diagnostics-on enhanced
 firmware, then uses the same standard Keyboard LED Output Report ID 1 for
 low-latency state delivery: a one-slot change is a delta, while selected or
@@ -39,7 +42,7 @@ are persistent states, idle and unassigned remain distinct, and a moved task's
 green light follows its new slot. Recovery replays a fresh snapshot after
 startup, reconnect, transport failure, or commit-proof timeout; healthy
 heartbeats only renew the lease.
-Bluetooth production is V2-only and uses the user's persistent NuphyMicro
+Bluetooth bootstraps V2 and opts into ten-key V3 after HELLO bit 2; both use the user's persistent NuphyMicro
 brightness so a transient Codex Auto Dim zero cannot look like a dropped
 takeover. USB keeps active tasks visible at zero and permits a real zero only
 when no visible task remains. The firmware retains compact/legacy decoders for

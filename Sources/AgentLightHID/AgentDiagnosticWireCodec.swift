@@ -99,6 +99,7 @@ public struct AgentDiagnosticHello: Codable, Equatable, Sendable {
     /// not advertise this bit, so the App never sends diagnostic requests to
     /// a diagnostics-off image.
     public let supportsDiagnostics: Bool
+    public let supportsAgentWireV3: Bool
 
     public init(frame: AgentDiagnosticFrame) throws {
         guard frame.type == .hello, frame.payload.count == 8 || frame.payload.count == 9 else {
@@ -117,6 +118,7 @@ public struct AgentDiagnosticHello: Codable, Equatable, Sendable {
             UInt32(frame.payload[6]) << 16 | UInt32(frame.payload[7]) << 24
         supportsAgentWireV2 = frame.payload.count >= 9 && frame.payload[8] & 0x01 != 0
         supportsDiagnostics = frame.payload.count >= 9 && frame.payload[8] & 0x02 != 0
+        supportsAgentWireV3 = frame.payload[0] == 1 && frame.payload.count >= 9 && frame.payload[8] & 0x04 != 0
     }
 }
 

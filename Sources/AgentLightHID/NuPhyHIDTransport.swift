@@ -69,6 +69,9 @@ public enum AgentWireTransmissionOperation: String, Equatable, Sendable {
     case v2Delta
     case v2Configuration
     case v2Control
+    case v3Snapshot
+    case v3Heartbeat
+    case v3Release
 }
 
 public enum AgentWireTransmissionError: String, Equatable, Sendable {
@@ -126,6 +129,8 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
     private var inputMonitor: HIDInputReportMonitor?
     private var pressedAgentSlots: Set<Int> = []
     private var agentKeyDebouncer = BluetoothAgentKeyDebouncer()
+    private var chordDecoder = BluetoothAgentKeyChordDecoder()
+    private var v3SessionGate = AgentWireV3SessionGate()
     private var pressedAcknowledgment: Bool?
     private var batteryTelemetryDecoder = BluetoothBatteryTelemetryDecoder()
     private var diagnosticFrameDecoder = AgentDiagnosticFrameDecoder()
@@ -408,6 +413,15 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
 
     // MARK: Agent Wire v2
 
+    public func sendAgentWireV3(_ packet: LightingPacketV3, txSequence: UInt32? = nil) throws {
+        let operation: AgentWireTransmissionOperation = packet.kind == .snapshot ? .v3Snapshot :
+            (packet.kind == .heartbeat ? .v3Heartbeat : .v3Release)
+        try sendAgentWire(operation: operation, txSequence: txSequence) { encoder, caps in
+            try encoder.encodeLogicalCodes(AgentWireV3Encoder.encode(packet), capsLockOn: caps,
+                                           insertFullTransitionSpacers: true)
+        }
+    }
+
     /// Arms the versioned six-state channel. The enhanced firmware advertises
     /// support in its diagnostic HELLO before the App calls this method; an
     /// older firmware therefore remains on the compact BLE compatibility path
@@ -634,10 +648,13 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
     ) throws {
         let started = ProcessInfo.processInfo.systemUptime
         let capability = queue.sync { agentWireEncoder.capability }
+        let isV3 = operation == .v3Snapshot || operation == .v3Heartbeat || operation == .v3Release
+        let v3Token = queue.sync { v3SessionGate.token }
         var recordedBytes: [UInt8] = []
         var logicalCodes: [UInt8] = []
         var reacquired = false
         do {
+            if isV3 && v3Token == nil { throw NuPhyHIDError.reportFailed(kIOReturnNotReady) }
             try AgentLightTransmissionLock().withLock {
             let caps = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
             var packet: [UInt8] = try queue.sync {
@@ -654,7 +671,7 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
                 )
                 let wake = AgentWireEncoder.wakeWireByte(capsLockOn: caps)
                 recordedBytes.append(wake)
-                try sendRawOutputByte(wake)
+                try sendRawOutputByte(wake, v3Token: isV3 ? v3Token : nil)
                 Thread.sleep(forTimeInterval: Self.agentWireLongWakeHold)
                 // The WAKE byte remains asserted during this guard. Firmware
                 // qualifies it by duration, resets any half packet, and enters
@@ -685,7 +702,7 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
                 override: symbolIntervalOverride
             )
             for (byte, holdInterval) in zip(packet, holdIntervals) {
-                try sendRawOutputByte(byte)
+                try sendRawOutputByte(byte, v3Token: isV3 ? v3Token : nil)
                 // A report write only changes the nRF register. Keep every
                 // logical level, including the final one, asserted long enough
                 // for the STM32 poller to observe it before another operation
@@ -812,8 +829,11 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
         }
     }
 
-    private func sendRawOutputByte(_ byte: UInt8) throws {
+    private func sendRawOutputByte(_ byte: UInt8, v3Token: UInt64? = nil) throws {
         try queue.sync {
+            if let v3Token, !v3SessionGate.allows(v3Token) {
+                throw NuPhyHIDError.reportFailed(kIOReturnNotReady)
+            }
             guard Self.accessState == .granted else { throw NuPhyHIDError.permissionDenied }
             guard let currentDevice else { throw NuPhyHIDError.deviceNotConnected }
             do {
@@ -1102,12 +1122,24 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
         inputMonitor = nil
         pressedAgentSlots.removeAll()
         agentKeyDebouncer = BluetoothAgentKeyDebouncer()
+        chordDecoder = BluetoothAgentKeyChordDecoder()
+        v3SessionGate.reset()
         pressedAcknowledgment = nil
         batteryTelemetryDecoder = BluetoothBatteryTelemetryDecoder()
         diagnosticFrameDecoder = AgentDiagnosticFrameDecoder()
     }
 
     private func handleInputReport(_ bytes: [UInt8]) {
+        let chord = chordDecoder.ingest(report: bytes, at: ProcessInfo.processInfo.systemUptime)
+        if chord.consumed {
+            // Chord preemption is an explicit barrier for any interrupted
+            // slow frame; firmware restarts its retained HELLO/receipt intent.
+            diagnosticFrameDecoder = AgentDiagnosticFrameDecoder()
+            if let event = chord.event, let frame = try? event.frame() {
+                diagnosticEventContinuation.yield(.frame(frame))
+            }
+            return
+        }
         for usage in bytes where
             (BluetoothAgentKeyUsage.diagnosticBase...BluetoothAgentKeyUsage.diagnosticLast)
                 .contains(usage) {
@@ -1131,6 +1163,10 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
             report: bytes,
             at: ProcessInfo.processInfo.systemUptime
         ) {
+            if case .frame(let frame) = event, frame.type == .hello,
+               let hello = try? AgentDiagnosticHello(frame: frame) {
+                v3SessionGate.observe(hello)
+            }
             diagnosticEventContinuation.yield(event)
             switch event {
             case .legacy(let code):

@@ -60,13 +60,17 @@ WAKE 450ms（保持同一个 raw byte）
 每次周期 authoritative snapshot 都强制走 LONG WAKE，再进行 CRC snapshot 原子
 提交。因此 recovery path 在固件已经退回 200ms polling 时仍能重新 bootstrap。
 
-## BLE 六态 V2 生产路径
+## BLE 十键 v3 候选与六态 V2 兼容路径
+
+十键 v3 已接入能力协商、状态提交、续租和低延迟组合报告事件，尚未实机验证。
+新增 logical/receipt/HELLO bit 2 与时序见 [BLE 十键运行链路](BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md)。
+以下 v2 描述适用于未声明 v3 的兼容固件；v3 会话不使用六键投影或 schema 1 渲染诊断。
 
 Codex Micro 的公开语义有六种状态：unassigned、idle、thinking、complete、
 requiresInput、error。旧 Agent Wire 的四态基础码无法区分 unassigned 和 idle，
 也把 Complete/Error 表示成事件；这不适合作为 BLE 正常状态的唯一来源。
 
-因此当前 NuphyBar 的 BLE 生产同步只使用 Agent Wire v2：普通单槽变化是
+因此未协商 v3 的 NuphyBar BLE 同步使用 Agent Wire v2：普通单槽变化是
 低延迟 delta，槽位重排、selected、启动/重连和终态校正是 CRC 保护的原子六态 snapshot。
 它在同一 Keyboard LED 通道上保持 Complete/Error、区分 idle/unassigned，并让任务移动
 时绿灯随槽位移动。当前 App 不对未宣告 v2 的旧固件回退 compact/legacy 生产协议。

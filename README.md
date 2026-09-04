@@ -61,7 +61,7 @@ external CodeIsland webhook (optional) ─────────────�
                                           ▼
                          AppModel / enhanced delivery state machine
       ├── USB: negotiated 20-byte LightingPacketV3 (10 keys), v2 fallback → Raw HID
-      └── BLE: Agent Wire v2 → Keyboard LED Output Report ID 1
+      └── BLE: negotiated ten-key v3, six-key v2 fallback → LED Output Report ID 1
                                       │
                                       ▼
                          Air60 V2 enhanced firmware
@@ -154,14 +154,16 @@ git -C firmware/upstream/qmk_firmware submodule update --init \
 ./firmware/air60-v2-enhanced/build.sh
 ```
 
-The USB ten-key v3 path is an experimental, build-tested candidate, not yet
-hardware-validated. Bluetooth remains six-key Agent Wire v2. See the
+The USB and negotiated BLE ten-key v3 paths are experimental, build-tested
+candidates, not yet hardware-validated. Older BLE peers retain six-key v2. See the
 [v3 protocol and validation record](docs/LIGHTING_PROTOCOL_V3.zh-CN.md) for
 negotiation, sparse ownership, recovery, hashes and outstanding validation.
+The [BLE v3 specification](docs/BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md) covers
+capability gating, compact heartbeat, event chords and their timing budgets.
 
 Only flash an Air60 V2 ANSI image. Keep NuPhy's official recovery image. The
-firmware retains the six-slot wire capacity and the host's normal-key
-fail-open behavior; the UI's reserved slots 7–10 are not firmware support.
+v3 candidate implements all ten keys and normal-key fail-open behavior;
+older v2 firmware remains limited to six keys.
 
 ## Verification status
 

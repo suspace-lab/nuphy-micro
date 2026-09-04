@@ -2,6 +2,7 @@
 #pragma once
 
 #include "nuphybar_protocol.h"
+#include "agent_wire_v3.h"
 
 #ifndef NUPHYBAR_DIAGNOSTICS_ENABLE
 #    define NUPHYBAR_DIAGNOSTICS_ENABLE 1
@@ -92,6 +93,7 @@ typedef enum {
     AGENT_COMMIT_V2_SNAPSHOT = 6,
     AGENT_COMMIT_V2_DELTA = 7,
     AGENT_COMMIT_V2_CONFIGURATION = 8,
+    AGENT_COMMIT_V3_STATE = 9,
 } agent_commit_kind_t;
 
 typedef enum {
@@ -163,6 +165,7 @@ typedef struct {
     agent_wire_capability_t capability;
     agent_light_state_t state;
     agent_light_v2_state_t v2_state;
+    agent_wire_v3_t v3;
     uint8_t v2_frame_kind;
     uint8_t v2_fragment_count;
     uint8_t v2_expected_fragments;

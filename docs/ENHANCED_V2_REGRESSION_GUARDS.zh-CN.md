@@ -4,7 +4,7 @@
 
 ## 1. 协议与权威
 
-- App 的蓝牙生产链路只有 Agent Wire V2。HELLO capability 是握手和诊断证据，不是回退到 compact 或 legacy 的开关。
+- App 的蓝牙链路以 Agent Wire V2 握手/兼容；仅在合法 HELLO bit 2 后启用十键 v3 候选。没有该能力仍使用六键 v2，不回退 compact 或 legacy。v3 的新增边界见 [BLE 十键实施进度](BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md)。
 - diagnostics-off 固件仍必须编译最小控制面：V2 HELLO、configuration receipt、snapshot receipt。关闭诊断只移除 capture、State/Render Proof、counter pages 和 fault injection。
 - `IOHIDDeviceSetReport` 成功只证明 macOS 接受写入，不代表固件已经提交。configuration 和 snapshot 必须由匹配的 `kind + CRC16 digest + strictly-newer UInt32 commitSequence` 证明。
 - 普通 delta 不逐帧等待 ACK；失败后由带证明的权威 snapshot 恢复。这是当前 V2 的明确边界，不得伪装成完整 sequence/ACK 协议。

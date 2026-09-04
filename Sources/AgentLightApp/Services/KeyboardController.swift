@@ -48,6 +48,10 @@ actor KeyboardController {
         try transport.send(command)
     }
 
+    func sendAgentWireV3(_ packet: LightingPacketV3, txSequence: UInt32? = nil) throws {
+        try transport.sendAgentWireV3(packet, txSequence: txSequence)
+    }
+
     func sendBluetoothLighting(_ frame: BluetoothLightingFrame?) throws {
         try transport.sendBluetoothLighting(frame)
     }

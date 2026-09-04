@@ -14,6 +14,8 @@ cc \
   "$ROOT_DIR/src/nuphybar_protocol.c" \
   "$ROOT_DIR/src/nuphybar_ble.c" \
   "$ROOT_DIR/src/agent_light_transport.c" \
+  "$ROOT_DIR/src/nuphybar_protocol_v3.c" \
+  "$ROOT_DIR/src/agent_wire_v3.c" \
   "$ROOT_DIR/tests/test_protocol.c" \
   -o "$BUILD_DIR/test_protocol"
 "$BUILD_DIR/test_protocol"
@@ -38,6 +40,8 @@ cc \
   -I "$ROOT_DIR/src" \
   "$ROOT_DIR/src/nuphybar_protocol.c" \
   "$ROOT_DIR/src/agent_light_transport.c" \
+  "$ROOT_DIR/src/nuphybar_protocol_v3.c" \
+  "$ROOT_DIR/src/agent_wire_v3.c" \
   "$ROOT_DIR/src/agent_light_diagnostics.c" \
   "$ROOT_DIR/tests/test_diagnostics.c" \
   -o "$BUILD_DIR/test_diagnostics"
@@ -52,6 +56,8 @@ cc \
   -I "$ROOT_DIR/src" \
   "$ROOT_DIR/src/nuphybar_protocol.c" \
   "$ROOT_DIR/src/agent_light_transport.c" \
+  "$ROOT_DIR/src/nuphybar_protocol_v3.c" \
+  "$ROOT_DIR/src/agent_wire_v3.c" \
   "$ROOT_DIR/src/agent_light_diagnostics.c" \
   "$ROOT_DIR/src/agent_light_control.c" \
   "$ROOT_DIR/tests/test_control.c" \
@@ -66,7 +72,18 @@ cc \
   -I "$ROOT_DIR/src" \
   "$ROOT_DIR/src/nuphybar_protocol.c" \
   "$ROOT_DIR/src/agent_light_transport.c" \
+  "$ROOT_DIR/src/nuphybar_protocol_v3.c" \
+  "$ROOT_DIR/src/agent_wire_v3.c" \
   "$ROOT_DIR/src/agent_light_control.c" \
   "$ROOT_DIR/tests/test_control.c" \
   -o "$BUILD_DIR/test_control_diagnostics_on"
 "$BUILD_DIR/test_control_diagnostics_on"
+
+for diagnostics in 0 1; do
+  cc -std=c11 -Wall -Wextra -Werror -DNUPHYBAR_DIAGNOSTICS_ENABLE="$diagnostics" \
+    -I "$ROOT_DIR/src" "$ROOT_DIR/src/nuphybar_protocol.c" \
+    "$ROOT_DIR/src/nuphybar_protocol_v3.c" "$ROOT_DIR/src/agent_wire_v3.c" \
+    "$ROOT_DIR/src/agent_light_transport.c" "$ROOT_DIR/tests/test_wire_v3.c" \
+    -o "$BUILD_DIR/test_wire_v3"
+  "$BUILD_DIR/test_wire_v3"
+done

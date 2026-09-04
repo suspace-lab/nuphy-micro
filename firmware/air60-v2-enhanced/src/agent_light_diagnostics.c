@@ -178,7 +178,7 @@ uint8_t agent_diagnostic_encode_hello(
         (uint8_t)transport->capability,
         0, 0, 0, 0,
         AGENT_DIAGNOSTIC_CAPABILITY_AGENT_WIRE_V2 |
-            AGENT_DIAGNOSTIC_CAPABILITY_CAPTURE,
+            AGENT_DIAGNOSTIC_CAPABILITY_CAPTURE | 0x04u,
     };
     write_u32(&payload[4], AGENT_DIAGNOSTIC_FIRMWARE_BUILD_ID);
     return agent_diagnostic_encode_frame(
@@ -191,7 +191,9 @@ uint8_t agent_diagnostic_encode_commit_receipt(
     uint8_t *symbols,
     uint8_t symbol_capacity) {
     uint16_t digest;
-    if (transport->last_commit_kind == AGENT_COMMIT_V2_CONFIGURATION)
+    if (transport->last_commit_kind == AGENT_COMMIT_V3_STATE)
+        digest = transport->v3.digest;
+    else if (transport->last_commit_kind == AGENT_COMMIT_V2_CONFIGURATION)
         digest = agent_light_v2_configuration_digest(&transport->v2_state);
     else if (transport->last_commit_kind == AGENT_COMMIT_V2_SNAPSHOT ||
              transport->last_commit_kind == AGENT_COMMIT_V2_DELTA)

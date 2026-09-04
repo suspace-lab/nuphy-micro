@@ -140,7 +140,7 @@ static void assert_v2_diagnostic_views(void) {
         &transport, 0u, symbols, sizeof(symbols)) == 46u);
     assert(diagnostic_encoded_byte(symbols, 12u) ==
         (AGENT_DIAGNOSTIC_CAPABILITY_AGENT_WIRE_V2 |
-         AGENT_DIAGNOSTIC_CAPABILITY_CAPTURE));
+         AGENT_DIAGNOSTIC_CAPABILITY_CAPTURE | 0x04u));
     assert(agent_diagnostic_encode_state_proof(
         &transport, now, 9u, symbols, sizeof(symbols)) == 115u);
     assert(agent_diagnostic_encode_render_proof(
