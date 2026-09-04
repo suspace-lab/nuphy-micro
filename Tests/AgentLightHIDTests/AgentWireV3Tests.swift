@@ -57,6 +57,23 @@ func bleV3Capability() throws {
     #expect(!gate.allows(token))
     gate.observe(old)
     #expect(gate.token == nil)
+    gate.observe(new)
+    let current = try #require(gate.token)
+    gate.observe(new)
+    #expect(gate.allows(current)) // Coalesced HELLO is not a new session.
+    gate.observe(old)
+    gate.observe(new)
+    #expect(!gate.allows(current)) // Revoked tokens must never revive.
+    let beforeReboot = try #require(gate.token)
+    let rebooted = try AgentDiagnosticHello(frame: AgentDiagnosticFrame(type: .hello, nonce: 0,
+        payload: [1, 3, 0, 2, 0, 0, 0, 0, 5]))
+    gate.observe(rebooted)
+    #expect(!gate.allows(beforeReboot))
+    let beforeBuild = try #require(gate.token)
+    let rebuilt = try AgentDiagnosticHello(frame: AgentDiagnosticFrame(type: .hello, nonce: 0,
+        payload: [1, 3, 0, 2, 1, 0, 0, 0, 5]))
+    gate.observe(rebuilt)
+    #expect(!gate.allows(beforeBuild))
 }
 
 @Test("BLE event chords use unordered reserved usages and complete in 13 reports", arguments: 0..<10)

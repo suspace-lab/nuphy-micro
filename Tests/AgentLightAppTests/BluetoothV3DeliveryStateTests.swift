@@ -35,3 +35,75 @@ func bluetoothV3DeliveryProof() throws {
     let stale = delivery.acknowledge(proof, at: 25)
     #expect(!stale)
 }
+
+@Test("BLE v3 changing desired state cannot starve proof recovery")
+func bluetoothV3RecoveryUnderContinuousUpdates() throws {
+    var delivery = BluetoothV3DeliveryState()
+    for generation in UInt32(1)...10 {
+        let snapshot = try PhysicalAgentKeySnapshot(generation: generation, managedMask: 1,
+            states: [.thinking] + Array(repeating: .unassigned, count: 9))
+        delivery.sending(try LightingPacketV3.snapshot(snapshot, features: [.taskSwitching], leaseSeconds: 20),
+                         at: Double(generation - 1) * 2)
+    }
+    #expect(!delivery.needsRecovery(at: 19.99))
+    #expect(delivery.needsRecovery(at: 20))
+    let first = delivery.takeRecovery(at: 20)
+    #expect(first == .snapshot)
+    let repeated = delivery.takeRecovery(at: 20)
+    #expect(repeated == nil)
+    delivery.sending(try #require(delivery.packet), at: 25)
+    #expect(!delivery.needsRecovery(at: 39.99))
+    let second = delivery.takeRecovery(at: 40)
+    #expect(second == .renegotiate)
+}
+
+@Test("BLE v3 valid proof resets escalation; write failure invalidates proof")
+func bluetoothV3RecoveryProofAndFailure() throws {
+    var delivery = BluetoothV3DeliveryState()
+    let snapshot = try PhysicalAgentKeySnapshot(generation: 1, managedMask: 1,
+        states: [.thinking] + Array(repeating: .unassigned, count: 9))
+    let packet = try LightingPacketV3.snapshot(snapshot, features: [.taskSwitching], leaseSeconds: 20)
+    delivery.sending(packet, at: 0)
+    let first = delivery.takeRecovery(at: 20)
+    #expect(first == .snapshot)
+    let digest = AgentWireV3Encoder.digest(packet)
+    let receipt = try AgentDiagnosticCommitReceipt(frame: AgentDiagnosticFrame(type: .commitReceipt,
+        nonce: 0, payload: [1, 0, 0, 0, 9, UInt8(truncatingIfNeeded: digest), UInt8(digest >> 8), 0xFF]))
+    let accepted = delivery.acknowledge(receipt, at: 25)
+    #expect(accepted)
+    #expect(!delivery.needsRecovery(at: 44.99))
+    let recoveredFirst = delivery.takeRecovery(at: 45)
+    #expect(recoveredFirst == .snapshot)
+    delivery.requireRecovery()
+    #expect(delivery.provenSnapshot(at: 46) == nil)
+    let failedRetry = delivery.takeRecovery(at: 46)
+    #expect(failedRetry == .renegotiate)
+}
+
+@Test("BLE v3 late prior receipt proves link progress but not the current mapping")
+func bluetoothV3PriorReceiptIsNotCurrentProof() throws {
+    var delivery = BluetoothV3DeliveryState()
+    func packet(_ generation: UInt32) throws -> LightingPacketV3 {
+        try LightingPacketV3.snapshot(PhysicalAgentKeySnapshot(generation: generation, managedMask: 1,
+            states: [.thinking] + Array(repeating: .unassigned, count: 9)), features: [.taskSwitching], leaseSeconds: 20)
+    }
+    let prior = try packet(1)
+    let current = try packet(2)
+    delivery.sending(prior, at: 0)
+    delivery.sending(current, at: 9)
+    let digest = AgentWireV3Encoder.digest(prior)
+    let receipt = try AgentDiagnosticCommitReceipt(frame: AgentDiagnosticFrame(type: .commitReceipt,
+        nonce: 0, payload: [1, 0, 0, 0, 9, UInt8(truncatingIfNeeded: digest), UInt8(digest >> 8), 0xFF]))
+    let acknowledgedCurrent = delivery.acknowledge(receipt, at: 12)
+    #expect(!acknowledgedCurrent)
+    #expect(delivery.provenSnapshot(at: 12) == nil)
+    #expect(!delivery.needsRecovery(at: 31))
+    let duplicate = delivery.acknowledge(receipt, at: 19)
+    #expect(!duplicate)
+    #expect(delivery.needsRecovery(at: 32))
+    let expired = try AgentDiagnosticCommitReceipt(frame: AgentDiagnosticFrame(type: .commitReceipt,
+        nonce: 0, payload: [2, 0, 0, 0, 9, UInt8(truncatingIfNeeded: digest), UInt8(digest >> 8), 0xFF]))
+    let expiredAccepted = delivery.acknowledge(expired, at: 33)
+    #expect(!expiredAccepted)
+    #expect(delivery.needsRecovery(at: 33))
+}

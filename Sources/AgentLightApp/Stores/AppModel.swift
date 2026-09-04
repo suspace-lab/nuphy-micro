@@ -2153,6 +2153,16 @@ final class AppModel {
 
     private func sendBluetoothV3Update(_ update: PendingBluetoothEnhancedUpdate) async throws {
         guard bluetoothEnhancedAvailable, let physical = update.physicalSnapshot else { return }
+        let recovery = bluetoothV3Delivery.takeRecovery(at: ProcessInfo.processInfo.systemUptime)
+        if recovery == .renegotiate {
+            hidLogger.error("BLE v3 proof repeatedly timed out; rediscovering firmware session")
+            resetBluetoothV3()
+            invalidateBluetoothV2CommitProof()
+            // Retain this update (including an empty physical row) through the
+            // normal bootstrap. HELLO will enqueue the latest ten-key state.
+            try await sendBluetoothAgentWireV2Update(update)
+            return
+        }
         let snapshot = try PhysicalAgentKeySnapshot(generation: update.snapshot.generation,
             managedMask: physical.managedMask, states: physical.states, selectedKey: physical.selectedKey)
         let packet = try LightingPacketV3.snapshot(snapshot, features: update.features,
@@ -2164,7 +2174,8 @@ final class AppModel {
         let now = diagnosticMonotonicMs
         diagnosticTrace.append(DiagnosticEvent(appSessionId: diagnosticTrace.appSessionId,
             txSequence: txSequence, wallClock: Date(), monotonicMs: now, stage: .plan,
-            kind: .snapshot, reason: .stateChanged, sourceGeneration: packet.generation,
+            kind: recovery == nil ? .snapshot : .recoverySnapshot,
+            reason: recovery == nil ? .stateChanged : .connectionRecovery, sourceGeneration: packet.generation,
             expectedDigest: String(format: "%04X", AgentWireV3Encoder.digest(packet)),
             selectedKey: packet.selectedKey), nowMs: now)
         try await keyboard.sendAgentWireV3(packet, txSequence: txSequence)
@@ -2302,7 +2313,9 @@ final class AppModel {
                          * without spinning on a permanently broken HID path. */
                         bluetoothV2Recovery.beginSoftRecovery()
                         if bluetoothV3BootID != nil { resetBluetoothV3() }
-                        pendingBluetoothUpdate = update
+                        // A newer desired mapping may have arrived during the
+                        // failed await. Never replace it with this stale retry.
+                        if pendingBluetoothUpdate == nil { pendingBluetoothUpdate = update }
                         try? await Task.sleep(for: .milliseconds(250))
                         if !bluetoothEnhancedAvailable { return }
                     } else {
@@ -3518,6 +3531,7 @@ final class AppModel {
                      * recover even if the firmware already returned to slow
                      * polling or lost an earlier semantic packet. */
                     recoveryPolicy.recordFailure()
+                    if bluetoothV3BootID != nil { bluetoothV3Delivery.requireRecovery() }
                     bluetoothV2Recovery.beginSoftRecovery()
                     enhancedKeyboardStatus = .failed(error.localizedDescription)
                     hidLogger.error(

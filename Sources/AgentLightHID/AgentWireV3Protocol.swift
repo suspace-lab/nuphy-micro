@@ -6,8 +6,23 @@ import AgentLightCore
 struct AgentWireV3SessionGate {
     private var epoch: UInt64 = 0
     private var supported = false
-    mutating func reset() { epoch &+= 1; supported = false }
-    mutating func observe(_ hello: AgentDiagnosticHello) { supported = hello.supportsAgentWireV3 }
+    private var bootID: UInt16?
+    private var buildID: UInt32?
+    mutating func reset() {
+        epoch &+= 1
+        supported = false
+        bootID = nil
+        buildID = nil
+    }
+    mutating func observe(_ hello: AgentDiagnosticHello) {
+        if supported != hello.supportsAgentWireV3 || bootID != hello.firmwareBootId ||
+            buildID != hello.firmwareBuildId {
+            epoch &+= 1
+        }
+        supported = hello.supportsAgentWireV3
+        bootID = hello.firmwareBootId
+        buildID = hello.firmwareBuildId
+    }
     var token: UInt64? { supported ? epoch : nil }
     func allows(_ token: UInt64) -> Bool { supported && token == epoch }
 }

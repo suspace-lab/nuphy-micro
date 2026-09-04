@@ -11,6 +11,8 @@
   diagnostics-on/off 都声明 bit 2。没有第九字节、没有 bit 2 或未知 schema，不发送 v3。
 - HID 层独立保存本会话 capability；每个 v3 原始输出符号都校验会话 token。
   即使 App 异步观察到旧 HELLO，也不能把旧帧尾部发往重连后的未协商设备。
+  boot/build 改变或能力撤销同样换代 token；重复的同身份 HELLO 不打断发送，撤销后重新
+  声明能力也不会复活旧 token。
 - v3 断连/恢复后重新握手；旧 enhanced 固件继续六键 v2，不回退 compact/legacy 生产路径。
 - 接收到合法 v3 快照后才改变物理输入/渲染归属；半包期间保留旧状态。
   v3 会话拒绝旧 v2 snapshot/config/heartbeat/release；v2 HELLO 是明确的重新握手边界，
@@ -54,8 +56,17 @@ digest 为最近接受的完整 20-byte snapshot 的 CRC16-CCITT（poly 0x1021�
 
 App 只接受匹配 kind、digest 和严格更新的 UInt32 commitSequence；不把 SetReport 成功、
 电量 ACK 或旧六态投影当成十键 proof。发送新快照立即失效旧 proof；收到证明才显示已同步。
-超过 20 秒无证明重新发完整快照，正常每轮 3 秒 supervisor 后发送 compact heartbeat。
+超过 20 秒无有效链路证明，先在下一帧边界重新发完整快照；再次超时则重新进行 v2 HELLO
+协商，重新取得 boot/build 和十键能力，避免键盘静默重启后永久沿用旧事件 boot ID。
+普通状态更新不重置健康计时，连续更新也会在发送队列边界检查恢复，不能饿死恢复流程。
+心跳写入失败立即失效当前 proof，并安排快照恢复；有效回执清零恢复级数。
+正常每轮 3 秒 supervisor 后发送 compact heartbeat。
 传输任务和 supervisor 独立，状态变化不重启 supervisor；排队更新合并到最新值。
+发送失败只在没有更新的 pending 状态时放回失败帧，不覆盖发送期间到达的新映射。
+
+慢速回传可能在下一快照发送期间才完成。App 至多保留最近八次发送的 digest 与发送时间；
+20 秒内旧快照的严格更新回执仅证明链路仍有进展，不标记新 generation 已同步、不允许新映射
+事件路由。过期、未知 digest 和重复序号不延长健康窗口。这与当前 snapshot 的路由 proof 分开。
 
 固件在 v3 expiry/release/握手/断连时清掉旧回执意图，不允许过期状态的排队回执继续充当证明。
 事件抢占的 HELLO/receipt 则保留意图，从完整同步头重发。
@@ -135,6 +146,13 @@ kind=9 的 canonical digest 是提交证明，不冒充完整渲染诊断。USB 
 记录实际延迟及官方恢复镜像。当前没有执行刷写。
 
 ## 2026-09-04 验证记录
+
+恢复补丁（App/HID，无固件 wire 或源码变更）：`swift test` 275 项通过，
+`swift build -c release`、固件 C 回归和 `git diff --check` 通过。
+新增覆盖连续状态更新下的超时升级、有效 proof 清零恢复级数、心跳失败、
+迟到回执与当前路由 proof 隔离，以及 boot/build 换代、能力撤销后的 token 不复活。
+下列固件构建记录仍对应前一阶段的原始二进制；本补丁不改变固件哈希。
+仍未刷写或实机验证，v3 State/Render capture 与压缩/delta 下行不在本恢复补丁内。
 
 - `swift test`：272 项通过，包含十键参数化回传、HID 会话 token、FULL/SAFE 与提交证明测试。
 - `swift build -c release`：全部产品通过。
