@@ -1,0 +1,63 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  app:
+    name: macOS app
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build app bundle and DMG
+        env:
+          APP_VERSION: ${{ github.ref_name }}
+        run: ./script/package_release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NuphyMicro-macOS
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  firmware:
+    name: Air60 V2 firmware
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install ARM toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi libdigest-sha-perl
+      - name: Build firmware from pinned QMK source
+        run: |
+          chmod +x firmware/air60-v2-enhanced/build.sh firmware/air60-v2-enhanced/*.py
+          mkdir -p dist
+          ./firmware/air60-v2-enhanced/build.sh firmware/upstream/qmk_firmware dist/NuphyMicro-Air60-V2-enhanced.bin
+          shasum -a 256 dist/*.bin > dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NuphyMicro-firmware
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [app, firmware]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
