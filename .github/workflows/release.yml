@@ -35,11 +35,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Install ARM toolchain
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install ARM toolchain and QMK CLI
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi libdigest-sha-perl
+          pip install qmk
       - name: Build firmware from pinned QMK source
+        env:
+          QMK_HOME: ${{ github.workspace }}/firmware/upstream/qmk_firmware
         run: |
           chmod +x firmware/air60-v2-enhanced/build.sh
           [ -d firmware/air60-v2-enhanced ] && find firmware/air60-v2-enhanced -name '*.py' -exec chmod +x {} \; || true

@@ -475,9 +475,17 @@ public struct AgentDiagnosticFrameDecoder: Sendable {
     }
 
     private func decodeCompleteTriplets(_ symbols: [UInt8]) -> [UInt8] {
-        stride(from: 0, to: symbols.count - 2, by: 3).map { index in
-            (symbols[index] << 6) | (symbols[index + 1] << 3) | symbols[index + 2]
+        guard symbols.count >= 3 else { return [] }
+        var decoded: [UInt8] = []
+        decoded.reserveCapacity((symbols.count - 2 + 2) / 3)
+        var index = 0
+        while index + 2 < symbols.count {
+            let first = symbols[index] << 6
+            let second = symbols[index + 1] << 3
+            decoded.append(first | second | symbols[index + 2])
+            index += 3
         }
+        return decoded
     }
 
     private mutating func expireIfNeeded(at time: TimeInterval) -> [AgentDiagnosticDecodeEvent] {
