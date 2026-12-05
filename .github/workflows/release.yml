@@ -46,7 +46,9 @@ jobs:
       - name: Set up QMK
         env:
           QMK_HOME: ${{ github.workspace }}/firmware/upstream/qmk_firmware
-        run: qmk setup -y -H "$QMK_HOME"
+        run: |
+          chmod +x "$QMK_HOME"/util/*.sh "$QMK_HOME"/bin/* 2>/dev/null || true
+          qmk setup -y -H "$QMK_HOME"
       - name: Build firmware from pinned QMK source
         env:
           QMK_HOME: ${{ github.workspace }}/firmware/upstream/qmk_firmware
