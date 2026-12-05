@@ -22,11 +22,15 @@ ln -s /Applications "$IMAGE_DIR/Applications"
 
 rm -f "$DMG_PATH"
 codesign --verify --deep --strict "$APP_PATH"
-diskutil image create from \
+if ! diskutil image create from \
   --volumeName "$APP_NAME" \
   --format UDZO \
   "$IMAGE_DIR" \
-  "$TEMP_DMG" >/dev/null
+  "$TEMP_DMG" >/dev/null 2>&1; then
+  # Older macOS releases only provide hdiutil.
+  rm -f "$TEMP_DMG"
+  hdiutil create -volname "$APP_NAME" -srcfolder "$IMAGE_DIR" -ov -format UDZO "$TEMP_DMG" >/dev/null
+fi
 ditto --norsrc --noextattr --noqtn --noacl "$TEMP_DMG" "$DMG_PATH"
 hdiutil verify "$DMG_PATH" >/dev/null
 shasum -a 256 "$DMG_PATH"

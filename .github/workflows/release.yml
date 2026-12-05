@@ -43,6 +43,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi libdigest-sha-perl
           pip install qmk
+      - name: Set up QMK
+        env:
+          QMK_HOME: ${{ github.workspace }}/firmware/upstream/qmk_firmware
+        run: qmk setup -y -H "$QMK_HOME"
       - name: Build firmware from pinned QMK source
         env:
           QMK_HOME: ${{ github.workspace }}/firmware/upstream/qmk_firmware
