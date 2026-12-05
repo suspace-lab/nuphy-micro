@@ -14,9 +14,13 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Build app bundle and DMG
+        with:
+          submodules: recursive
+      - name: Build app bundle (verbose)
+        run: ./script/build_app.sh "$RUNNER_TEMP/NuphyMicro.app"
+      - name: Package DMG
         env:
-          APP_VERSION: ${{ github.ref_name }}
+          APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '0.0.0-dev' }}
         run: ./script/package_release.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -37,7 +41,8 @@ jobs:
           sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi libdigest-sha-perl
       - name: Build firmware from pinned QMK source
         run: |
-          chmod +x firmware/air60-v2-enhanced/build.sh firmware/air60-v2-enhanced/*.py
+          chmod +x firmware/air60-v2-enhanced/build.sh
+          [ -d firmware/air60-v2-enhanced ] && find firmware/air60-v2-enhanced -name '*.py' -exec chmod +x {} \; || true
           mkdir -p dist
           ./firmware/air60-v2-enhanced/build.sh firmware/upstream/qmk_firmware dist/NuphyMicro-Air60-V2-enhanced.bin
           shasum -a 256 dist/*.bin > dist/SHA256SUMS.txt
