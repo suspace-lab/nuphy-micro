@@ -1,5 +1,13 @@
 # Enhanced V2 回归保护清单
 
+> 2026-09-06：V2/compact/legacy 运行路径已退役。本文六键握手、回退与接管描述只保留为历史证据，
+> 当前 App/固件只运行 V3；能力缺失时零接管。普通键隔离、Caps Lock、原子提交与 fail-open 约束仍适用。
+> 当前协议见 [BLE V3](BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md) 与 [USB V3](LIGHTING_PROTOCOL_V3.zh-CN.md)。
+
+
+这些规则针对六键 v2 兼容链路；v3 使用独立 generation/sequence 及绑定证明，不照搬 v2 的去重和恢复条件。
+十键新增约束见 [responsive 修订](BLE_RESPONSIVE_V3.zh-CN.md)。
+
 这份文档记录 Air60 V2 enhanced 链路中已经在实机上造成过故障、但很容易在重构时被当作“可以简化”的约束。修改相关代码前必须同时检查 App、HID 编码、固件队列和这里列出的测试。
 
 ## 1. 协议与权威
@@ -67,3 +75,23 @@ git diff --check
 ```
 
 涉及固件队列、输入或 build-time diagnostics 时，必须同时构建 diagnostics-off/on 两份固件。实机检查至少覆盖：启动接管、持续 60 秒不掉状态、complete 后换位、部分槽清除、全空重映射窗口、连续两次长按聚焦、诊断帧/电量/heartbeat 干扰下的长按延迟、App 退出和 TTL fail-open。
+
+## 8. BLE 普通键长按连发
+
+BLE ACK、电量和协议回执借用键盘 usage 0x87..0xA4。即使报告仍含有普通键，
+额外的合成 key-down 也可能干扰主机的连发；不能把“未调用 clear_keyboard”视为保护。
+
+- 普通按键按下前释放当前合成 usage/chord，保留被打断的 HELLO/receipt 意图。
+- 普通键或修饰键按住时暂停所有额外合成 key-down；6KRO/NKRO 都必须检查。
+- 多键同时按住时，释放其中一个键不能恢复回传。
+- 松开后从完整帧重发 HELLO/receipt，不能续发已超过主机解析超时的半帧；ACK/电量和普通提示按有界 pending 槽合并。
+- 协议接收、TTL 与 fail-open 继续运行；真实断连/release 仍清理旧队列。
+
+`test.sh` 中的 `test_ble_input.py` 提取生产 keymap 的完整队列及 pre-process 函数，
+在模拟 QMK report/时钟上分别编译 diagnostics on/off；覆盖方向键、退格、Delete 连续
+60 秒期间的 ACK/电量干扰、回执重发、多键、NKRO、chord 抢占、队列取消和计时器回绕。
+完整 QMK 构建负责校验真实 QMK 头文件及整份翻译单元。
+
+实机仍需：BLE 下上述键各长按至少 60 秒（包括 Shift+方向键），期间发生任务状态更新、
+heartbeat 和电量回传；松开后确认任务接管/回执恢复，再验证 App 退出、TTL 与重连。
+此项目前为自动测试/构建候选，尚未确认消除用户键盘上的故障。

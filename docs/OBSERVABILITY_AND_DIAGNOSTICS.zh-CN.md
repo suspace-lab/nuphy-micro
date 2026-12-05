@@ -1,6 +1,6 @@
-# NuphyBar 可观测性与故障定位方案
+# NuphyMicro 可观测性与诊断规范
 
-本文定义 NuphyBar 从 Agent 状态源到键盘最终灯效的端到端诊断体系。目标是让“无任务槽位闪烁紫灯”这类问题不再依赖猜测，而能通过一次诊断抓取准确回答：
+本文定义 NuphyMicro 从 Agent 状态源到键盘最终灯效的端到端诊断体系。目标是让“无任务槽位闪烁紫灯”这类问题不再依赖猜测，而能通过一次诊断抓取准确回答：
 
 1. App 收到了什么；
 2. App 映射、计划并发送了什么；
@@ -10,18 +10,24 @@
 
 本方案是 [`DEVELOPMENT_STANDARD.zh-CN.md`](DEVELOPMENT_STANDARD.zh-CN.md) 的专项规范。实现时不得记录任务标题、提示词、回复正文或普通按键。
 
-## 1. 当前诊断为什么不够
+## 1. 当前适用范围
 
-现有证据彼此不关联：
+本文的 14-byte canonical、BEGIN/END barrier、事件 overlay、counter pages 和完整支持包
+描述保留的 legacy/v2 诊断链路。它不是十键 Lighting v3 的权威快照，也不表示当前界面
+已经提供旧 NuphyBar 的完整诊断工作台。
 
-- Codex Micro 日志能看到 snapshot，但不能证明 App 最终映射成了什么 wire state；
-- `IOHIDDeviceSetReport` 成功只能证明 macOS 接受了写请求，不能证明 nRF 转发或 STM32 解码成功；
-- firmware ACK + battery proof 能证明兼容固件有响应，不能证明某个槽的状态正确；
-- 当前 `0x9D...0xA4` diagnostic usage 只有八种聚合分类，不能表达逐槽状态、event overlay、selected、parser 结果或最终 RGB；
-- QMK Console 的 raw byte 日志能证明输入，但不能与 App 的某次发送一一对应；
-- 肉眼看到颜色时，无法判断它来自 Agent renderer、selected 呼吸、瞬时 event，还是已经交还给原厂 RGB。
+| 路径 | 当前证明范围 |
+| --- | --- |
+| legacy/v2 | State/Render、分类 counters、归因模型和支持包代码；BLE v2 State Proof 可带权威摘要扩展 |
+| BLE v3 基础 bit 2 | kind 9 canonical digest 提交证明；旧六槽 mirror 不能证明 sparse mask |
+| responsive v3 / 新 USB 诊断能力 | 只读 PhysicalDiagnosticProof，20-byte packet + revision/active/key/RGB/owner，共 28 bytes |
 
-因此后续不能再以“多打一条日志”为目标，而要形成可关联、可比较、可自动归因的证据链。
+十键只读查询和导出格式以 [responsive 修订](BLE_RESPONSIVE_V3.zh-CN.md) 为准，
+不使用旧 BEGIN/END 暂停正常状态下发，不冒充完整 counters/故障注入支持包。
+`PhysicalDiagnosticCapture` 保存期望/实际 packet、原始响应帧、时间及 boot/build；
+工厂 RGB 未观测时为 unknown。当前 AppModel 有捕获/导出方法，顶层 UI 尚无完整诊断入口。
+历史实测见 [2026-08 归档](archive/OBSERVABILITY_IMPLEMENTATION_STATUS.zh-CN.md)，
+当前候选验证见 [验证记录](VERIFICATION.zh-CN.md)。
 
 ## 2. 诊断成功标准
 
@@ -117,6 +123,11 @@ CRC 参数固定为 polynomial `0x1021`、initial value `0xFFFF`、不反射、�
 
 如果两端 digest 相同，说明 source 之后到 firmware commit 之间的最终语义一致；如果不同，再比较字段级证明确定差异。
 
+BLE v2 State Proof 接受 28-byte legacy payload 或 32-byte 扩展：末四字节为 v2 digest16、
+authoritative/synced/selected flags、active count/brightness。六态权威是 v2 扩展与提交摘要，
+不能把旧 2-bit mirror 当作完整六态。固件 counters 当前为五页（旧四页加 v2 页），
+消费者必须按响应页数收集，不硬编码历史四页；USB legacy 32-byte 报告仍承载其 28-byte proof。
+
 ### 4.2 Render Proof
 
 固件必须能对指定槽返回一次原子 render proof：
@@ -185,11 +196,11 @@ lastCommitTick
 
 ### 5.2 60 秒诊断会话
 
-App 设置页增加“开始诊断”操作，默认持续 60 秒：
+legacy 诊断编排方法默认持续 60 秒；以下为模型流程，不代表当前设置页已有该入口：
 
 1. 生成 `captureId`，完成承载 preflight；此时不得开始保存 raw bytes；
 2. 记录 S0/S1/S2 当前全量状态；
-3. 发送一次 preflight `DIAG_BEGIN`，取得 State Proof 与完整的四页 before-counters；这些结构化事件属于本次 `captureId`，但不得保存 raw bytes；
+3. 发送一次 preflight `DIAG_BEGIN`，取得 State Proof 与完整的完整 before-counters 页；这些结构化事件属于本次 `captureId`，但不得保存 raw bytes；
 4. before-counters 完整后再次发送同 capture nonce 的 `DIAG_BEGIN`，同时重新武装固件 60 秒超时；发送成功后才激活 raw capture 并锚定 App 的 60 秒窗口；
 5. 固件进入诊断模式，但不改变灯效、不续租 Agent state；
 6. 诊断期间每次状态提交返回 compact commit receipt；
@@ -205,7 +216,7 @@ App 必须按 single-flight 编排诊断：preflight、活动 capture 或 after-
 尚未结束时，“开始诊断”保持禁用，模型入口也必须拒绝重复调用，不能只依赖按钮状态。
 
 Native Shim 每次接受 Desktop 状态后，另存一份去敏回放点到
-`~/Library/Application Support/AgentLight/codex-micro-replay.json`。它只包含 6 个规范化槽位状态、
+`~/Library/Application Support/NuphyMicro/codex-micro-replay.json`。它只包含 6 个规范化槽位状态、
 选中槽、generation、schema 与采集时间，不包含任务标题、提示词、路径或 Desktop 内部标识。
 Agent 页的“回放录制消息”会保持顺序、压缩并限制消息间隔，在不重启 Desktop 的情况下重新驱动
 App → wire → firmware → render 诊断链路。回放证据必须标记为 mock，不能替代首次真实 Native
@@ -274,16 +285,16 @@ crc8:u8             // version...payload
   误判为按键；
 - frame 只承载诊断数据，不得模拟普通键盘字符；
 - 诊断回传队列必须有上限，状态更新优先于诊断；队列满时丢弃旧诊断并增加 counter；
-- 正式模式不主动发送完整帧，只保留现有低成本 ACK；完整证明只在诊断会话中返回。
+- HELLO/commit receipt 属于常驻控制面，diagnostics-off 仍保留；完整 legacy State/Render 仅在诊断会话中返回。
 - 同时最多发送一帧；已经开始发送的 framed response 必须保持原子边界，可选 legacy
   aggregate 不得为抢占它而制造“旧帧尾 + 新帧头”；完整 proof 每秒最多一组，commit
   receipt 可以合并但不能无限排队；
-- `DIAG_END` 是唯一允许抢占当前诊断帧的无损 session barrier；固件完成抢占后必须以
-  `HELLO` 回显 END nonce。App 必须等到同 nonce HELLO 后才发送新会话 snapshot/BEGIN，
+- Agent Key 可优先抢占，未完成 HELLO/receipt 意图必须恢复。`DIAG_END` 是显式的无损
+  session barrier；固件处理 END 后必须以 `HELLO` 回显 END nonce。App 必须等到同 nonce HELLO 后才发送新会话 snapshot/BEGIN，
   丢失时只做有界重试，不能靠固定 sleep 假定 barrier 成功；
 - App decoder 必须接受诊断帧与电量、ACK、Agent Key report 交错，不能把其他 usage 当成帧 payload。
 
-建议 frame types：
+已定义的 frame types：
 
 | type | 内容 |
 | --- | --- |
@@ -292,11 +303,13 @@ crc8:u8             // version...payload
 | `STATE_PROOF` | canonical state 的字段级快照 |
 | `RENDER_PROOF` | 指定槽的 owner/layer/effect/RGB |
 | `COUNTERS` | 分类 counters 与最后失败原因 |
-| `TRACE_CHUNK` | 工程模式的小型 ring-buffer 片段 |
+| `TRACE_CHUNK` (6) | 工程模式的小型 ring-buffer 片段 |
+| `AGENT_KEY_V3` (7) | v3 事件类型，实际快速回传另走组合报告 |
+| `PHYSICAL_PROOF` (8) | 十键只读证明，见 responsive 修订 |
 
 ### 6.3 Host 到固件的请求
 
-在未占用的 logical control 范围中定义诊断控制序列，建议从 `87` 开始：
+legacy/v2 使用保留 logical `87` 开始诊断请求：
 
 ```text
 87, args, nonce      DIAG_REQUEST
@@ -330,7 +343,7 @@ FULL 映射下 logical `87` 的 raw byte 与屏蔽 Caps bit 后的 LONG WAKE 相
 
 ### 6.5 USB Raw HID 诊断承载
 
-USB 必须返回与 Bluetooth 相同的 canonical State Proof、Render Proof 和四页
+USB 必须返回与 Bluetooth 相同的 canonical State Proof、Render Proof 和全部
 Counters，但不需要把二进制再转成 usage symbols。VIA 32-byte report 使用自定义
 value `0x50`：request 的 byte 3/4/5 分别为 kind、option、nonce，byte 31 为
 CRC8；response 的 byte 3...30 直接承载 28-byte State Proof 或 counter page，
@@ -338,7 +351,7 @@ Render Proof 使用 byte 3...25。host 根据当前未完成请求恢复统一�
 的 State Proof 返回后自动以相同 slot/nonce 请求已冻结的 Render Proof。
 
 能力探测 `0x4F` 的 byte 8...15 携带 schema、firmware build ID、boot ID 和
-marker `0x44`。没有合法 marker/metadata 的旧 USB 固件只能继续使用 Lighting v2，
+marker `0x44`。缺少 V3 capability 的旧 USB 固件不可用；支持 V3 但无诊断 marker/metadata 的设备，
 App 不得向其发送 `0x50`。USB 和 Bluetooth 最终进入同一套 App decoder、对账、
 归因与支持包模型，不能维护两套含义不同的 proof。
 
@@ -496,84 +509,8 @@ before/after 分类 reject counter 只增加一个原因），允许高置信度
 
 验收标准：每种注入都在一次 60 秒诊断会话内定位到正确层级，不把下游现象误归因给上游；证据被故意删除时必须报告“证据不足”。
 
-## 12. 实施阶段
+## 12. 维护与验收
 
-### P0：统一 App trace，不改 wire
-
-- 建立结构化 `DiagnosticEvent` 和 10 分钟 ring buffer；
-- 为 source、normalize、plan、encode、send、ACK 增加稳定 stage；
-- CLI 导出时间线与 expected state；
-- 统一 QMK Console 日志格式。
-
-建议代码落点：
-
-```text
-Sources/AgentLightCore/AgentDiagnosticState.swift       canonical bytes、digest、diff
-Sources/AgentLightApp/Diagnostics/DiagnosticTrace.swift ring buffer 与隐私过滤
-Sources/AgentLightApp/Stores/AppModel.swift             S0...S3 埋点与 capture 编排
-Sources/AgentWireProbe/                                 首个命令行导出入口
-```
-
-完成后可以区分 S0...S3，但 firmware commit 与 render 仍需 Console 辅助。
-
-### P1：Canonical state 与 proof codec
-
-- Swift/C 共享 golden vectors；
-- 实现 CRC16 state digest；
-- 实现 diagnostic usage framing 和 decoder；
-- 只做纯函数/host firmware tests，不改变生产行为。
-
-建议代码落点：
-
-```text
-Sources/AgentLightHID/AgentDiagnosticWireCodec.swift
-Tests/AgentLightCoreTests/AgentDiagnosticStateTests.swift
-Tests/AgentLightHIDTests/AgentDiagnosticWireCodecTests.swift
-firmware/air60-v2-enhanced/src/agent_light_diagnostics.{c,h}
-firmware/air60-v2-enhanced/tests/test_diagnostics.c
-```
-
-### P2：固件 State/Render Proof
-
-- 增加分类 counters、commit sequence、render decision mirror；
-- 实现 DIAG_REQUEST 和 60 秒自动退出；
-- 返回 HELLO、STATE_PROOF、RENDER_PROOF、COUNTERS。
-
-必须修改 `agent_light_transport` 的每个 commit/reject 出口，而不是只在
-`nuphybar_enhanced.c` 外层猜测结果；render proof 则在最终 ownership 判断和
-亮度缩放完成后捕获。
-
-### P3：App 一键诊断与自动归因
-
-- 增加诊断设置页、逐槽对账表和支持包；
-- 实现规则引擎；
-- 对“空槽紫灯”等已知问题制作 fixture。
-
-建议新增 `DiagnosticsView`，但诊断模型和规则引擎不得依赖 SwiftUI，确保 CLI、
-单元测试和未来支持工具能复用同一逻辑。
-
-### P4：端到端故障注入与实机验收
-
-- 在 FULL、SAFE、USB 分别执行注入矩阵；
-- 验证诊断本身不影响输入、TTL、功耗和恢复；
-- 完成后才允许把旧散乱 diagnostic code 降级为兼容字段。
-
-## 13. 完成定义
-
-本方案完成时，维护者面对任意异常槽位，应能在 App 中开始诊断、点击槽位、导出支持包，并在不查看任务内容的前提下得到以下形式的结论：
-
-```text
-定位：Firmware renderer 之前的状态一致，renderer 之后不一致
-证据：
-- Source slot 4 = unassigned
-- App expected = off, event = none, digest = 0x4A31
-- Firmware committed = off, event = none, digest = 0x4A31
-- Render owner = agent, layer = base, expected RGB = 48,48,48
-- 用户观测 = flashing purple
-下一步：检查 framebuffer/PWM flush 或后续 RGB writer；无需修改 Native Shim 或 wire encoder
-```
-
-如果系统不能给出这类有证据的结论，就仍然不算具备完备的问题定位能力。
-
-当前逐项实现和验收状态见
-[`OBSERVABILITY_IMPLEMENTATION_STATUS.zh-CN.md`](OBSERVABILITY_IMPLEMENTATION_STATUS.zh-CN.md)。
+Swift/C 共享 golden、CRC、长度、nonce、未知版本、普通输入中断、超时和隐私测试随协议维护。
+只有同一次 capture 的完整证据才能用于归因，证据不足时明确返回不足。
+候选/实测范围及构建记录集中在 [验证记录](VERIFICATION.zh-CN.md)，旧实现过程保留在归档中。

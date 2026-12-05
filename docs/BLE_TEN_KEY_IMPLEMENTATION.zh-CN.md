@@ -1,32 +1,37 @@
 # BLE 十键运行链路（候选）
 
+本文记录原始 bit 2 profile。2026-09-05 新增 bit 3 响应性修订，当前实现的增量、绑定证明、
+快速事件与只读诊断以 [响应性修订](BLE_RESPONSIVE_V3.zh-CN.md) 为准；下文旧构建记录保留用于追溯。
+
 ## 状态与兼容性
 
 已接通 App → BLE 分帧 → 固件原子状态 → 提交回执 → 十键事件路由。USB v3 见
 [Lighting Protocol v3](LIGHTING_PROTOCOL_V3.zh-CN.md)。本版本是构建/自动测试验证的候选，
 尚未刷写或实机验证，不能将以下协议时序当作实测延迟。
 
-- App 始终用既有 v2 HELLO 启动；无任务时也能发现能力。
-- schema 1 HELLO 的第九个 payload byte：bit 0=v2、bit 1=诊断、bit 2=BLE v3。
+- App 仅用 V3 HELLO `[126,112]` 启动；固件对完整请求排队能力回复，无任务和重连也能发现。
+  HELLO 不提交状态、不续状态租约；发现阶段零接管，不先发送六键快照。
+- schema 1 HELLO 的第九个 payload byte：bit 0 保留且为 0、bit 1=诊断、bit 2=BLE v3、bit 3=responsive v3。
   diagnostics-on/off 都声明 bit 2。没有第九字节、没有 bit 2 或未知 schema，不发送 v3。
 - HID 层独立保存本会话 capability；每个 v3 原始输出符号都校验会话 token。
   即使 App 异步观察到旧 HELLO，也不能把旧帧尾部发往重连后的未协商设备。
   boot/build 改变或能力撤销同样换代 token；重复的同身份 HELLO 不打断发送，撤销后重新
   声明能力也不会复活旧 token。
-- v3 断连/恢复后重新握手；旧 enhanced 固件继续六键 v2，不回退 compact/legacy 生产路径。
+- v3 断连/恢复后重新握手；无 V3 能力时不可用，不回退 V2/compact/legacy。
 - 接收到合法 v3 快照后才改变物理输入/渲染归属；半包期间保留旧状态。
-  v3 会话拒绝旧 v2 snapshot/config/heartbeat/release；v2 HELLO 是明确的重新握手边界，
-  会清除旧 v3 generation，以支持 App 独立重启或旧 App 重新连接。
+  冷启动及运行中均拒绝旧 V2 HELLO/snapshot/config/heartbeat/release。V3 HELLO 保留有效状态，
+  允许下一份完整绑定替换，支持 App 重启；旧协议不能接管。
 
 ## 下行：状态、心跳、释放
 
-旧 idle logical 0...111 属于 legacy，112...127 在 v2 中用于 marker/type/CRC。
-v2 的既有 type 113...118 不变，126 是 marker，127 是 FULL 重复电平 spacer。
+logical 0...111 的旧状态编码与旧 V2 type 113...118 均不再解码为状态。
+112 是 V3 只读 HELLO，126 是 marker，127 是 FULL 重复电平 spacer。
 新增 type 119/121/122 仅在 marker 后解释；不能靠“旧 parser 拒绝 header”保证后续
 payload 无副作用，所以必须先验证 HELLO，禁止试探性发送。
 
 | 帧 | logical 序列 |
 | --- | --- |
+| HELLO | 126,112（无 payload，不接管、不续状态租约） |
 | snapshot | 126,119 + 27 个 6-bit fragment + 120 |
 | heartbeat | 126,121 + 7 个 6-bit fragment + 120 |
 | disable | 126,122 + 7 个 6-bit fragment + 120 |
@@ -56,7 +61,7 @@ digest 为最近接受的完整 20-byte snapshot 的 CRC16-CCITT（poly 0x1021�
 
 App 只接受匹配 kind、digest 和严格更新的 UInt32 commitSequence；不把 SetReport 成功、
 电量 ACK 或旧六态投影当成十键 proof。发送新快照立即失效旧 proof；收到证明才显示已同步。
-超过 20 秒无有效链路证明，先在下一帧边界重新发完整快照；再次超时则重新进行 v2 HELLO
+超过 20 秒无有效链路证明，先在下一帧边界重新发完整快照；再次超时则重新进行 V3 HELLO
 协商，重新取得 boot/build 和十键能力，避免键盘静默重启后永久沿用旧事件 boot ID。
 普通状态更新不重置健康计时，连续更新也会在发送队列边界检查恢复，不能饿死恢复流程。
 心跳写入失败立即失效当前 proof，并安排快照恢复；有效回执清零恢复级数。
@@ -122,14 +127,14 @@ App 对同一连接维护 UInt16 序号水位，要求距离 1...32767，拒绝�
 
 | 路径 | 发送时序预算 |
 | --- | --- |
-| 旧 46-symbol 事件 | 约 2.5 秒 |
-| 新 13-chord 事件 | 最后数据报告约 660ms，释放完成约 700ms，约减少 72% |
+| 旧 46-symbol 诊断事件（非 main 普通长按） | 约 2.5 秒 |
+| 新 13-chord 事件 | 最后数据报告约 660ms，释放完成约 700ms；main 普通长按仅发送一个 usage，不能以诊断帧比较提速 |
 | v3 snapshot FULL | 30 logical 基础 900ms；含重复 spacer 最多约 1.8 秒 |
 | v3 snapshot SAFE | 150 × 60ms = 9 秒 |
 | v3 heartbeat/disable SAFE | 50 × 60ms = 3 秒 |
 
 冷链路另加 450ms LONG WAKE + 50ms guard。长按阈值仍为 500ms，不包含在事件回传预算内。
-本阶段 v3 使用 latest-wins 全快照而非 delta；SAFE 状态更新较慢，但不再使用六槽投影，
+原始 bit 2 profile 使用 latest-wins 全快照而非 delta；SAFE 状态更新较慢，但不再使用六槽投影，
 也不以缩短未验证的射频间隔换取数字上的延迟。无线调度/报告组合转发必须实机验收。
 
 ## 验证边界
@@ -138,8 +143,8 @@ App 对同一连接维护 UInt16 序号水位，要求距离 1...32767，拒绝�
 generation/sequence 回绕、租约过期不能被 heartbeat 复活、旧 v2 RELEASE 隔离、
 旧 HELLO 重新接管、能力缺失与 HID token 失效、报告顺序变化及普通输入中断。
 
-完整 schema 1 State/Render capture 仍不能表达 v3 sparse mask，App 在 v3 会话禁用该入口；
-kind=9 的 canonical digest 是提交证明，不冒充完整渲染诊断。USB v3 行为保持不变。
+旧 schema 1 State/Render capture 不能表达 v3 sparse mask；kind=9 digest 仅为提交证明。
+当前修订新增 BLE type 8 / USB kind 7 的只读十键证据，见响应性修订。
 
 上线前需独立授权刷写 Air60 V2 ANSI，验证：SAFE/FULL、短按/长按、0 键、普通键并发、
 事件抢占回执恢复、持续运行、换位、断连、Mac/键盘重启、睡眠和 TTL fail-open；

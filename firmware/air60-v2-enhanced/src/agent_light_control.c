@@ -83,7 +83,7 @@ uint8_t agent_control_encode_hello(
         (uint8_t)(NUPHYBAR_FIRMWARE_BUILD_ID >> 8),
         (uint8_t)(NUPHYBAR_FIRMWARE_BUILD_ID >> 16),
         (uint8_t)(NUPHYBAR_FIRMWARE_BUILD_ID >> 24),
-        AGENT_CONTROL_CAPABILITY_AGENT_WIRE_V2 | 0x04u,
+        0x0Cu,
     };
     return agent_control_encode_frame(
         AGENT_CONTROL_HELLO, nonce, payload, sizeof(payload), symbols, symbol_capacity);

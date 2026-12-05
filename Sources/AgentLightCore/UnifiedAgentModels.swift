@@ -153,6 +153,15 @@ public extension CodexMicroSlotState {
     }
 }
 
+/// Selection policy for native Hook tasks; native Micro slots retain their mapping.
+public enum HookTaskAllocationStrategy: String, Codable, CaseIterable, Sendable {
+    case recent
+    case priority
+    case custom
+
+    public static let `default`: Self = .priority
+}
+
 public enum SlotAllocationMode: String, Codable, CaseIterable, Sendable {
     case partitioned
     case shared
@@ -264,7 +273,9 @@ public struct SlotAllocationEngine: Sendable {
 
     public func allocate(
         sessions: [UnifiedAgentSession],
-        previous: SlotAllocationResult? = nil
+        previous: SlotAllocationResult? = nil,
+        hookStrategy: HookTaskAllocationStrategy? = nil,
+        unreadTaskIDs: Set<SourceSessionID> = []
     ) -> SlotAllocationResult {
         let keyCount = min(
             SlotAllocationConfiguration.maximumKeyCount,
@@ -281,7 +292,7 @@ public struct SlotAllocationEngine: Sendable {
             }
         }
 
-        let ordered = candidates.sorted {
+        var ordered = candidates.sorted {
             let leftPriority = Self.priority($0.state)
             let rightPriority = Self.priority($1.state)
             if leftPriority != rightPriority { return leftPriority > rightPriority }
@@ -290,6 +301,28 @@ public struct SlotAllocationEngine: Sendable {
             if leftSticky != rightSticky { return leftSticky < rightSticky }
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
             return $0.id.rawValue < $1.id.rawValue
+        }
+
+        if let hookStrategy, hookStrategy != .custom {
+            // Replace only Hook positions in the established ordering, so comparisons
+            // remain transitive and other sources retain their existing policy.
+            let hookIndices = ordered.indices.filter {
+                ordered[$0].source == AgentObservationSource.nativeHooks.rawValue
+            }
+            let hooks = hookIndices.map { ordered[$0] }.sorted {
+                if hookStrategy == .priority {
+                    func rank(_ session: UnifiedAgentSession) -> Int {
+                        if session.state == .requiresInput || session.state == .error { return 3 }
+                        if unreadTaskIDs.contains(session.id) { return 2 }
+                        if session.state == .thinking { return 1 }
+                        return 0
+                    }
+                    if rank($0) != rank($1) { return rank($0) > rank($1) }
+                }
+                if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+                return $0.id.rawValue < $1.id.rawValue
+            }
+            for (index, session) in zip(hookIndices, hooks) { ordered[index] = session }
         }
 
         var assignedIDs = Set<SourceSessionID>()
@@ -301,8 +334,15 @@ public struct SlotAllocationEngine: Sendable {
         }
 
         func preferredKeys(for session: UnifiedAgentSession, in keys: [Int]) -> [Int] {
-            let sticky = previousKey[session.id].map { [$0] } ?? []
-            return sticky + keys.filter { !sticky.contains($0) }
+            if hookStrategy != nil && hookStrategy != .custom && session.source == AgentObservationSource.nativeHooks.rawValue {
+                return keys
+            }
+            // Binding changes and smaller layouts can retire a previous key.
+            // Preserve its position only within this rule's current keys.
+            guard let sticky = previousKey[session.id], keys.contains(sticky) else {
+                return keys
+            }
+            return [sticky] + keys.filter { $0 != sticky }
         }
 
         func assign(_ session: UnifiedAgentSession, to key: Int) {

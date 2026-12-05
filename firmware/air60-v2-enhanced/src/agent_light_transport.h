@@ -176,6 +176,7 @@ typedef struct {
     bool v2_supported;
     bool v2_authoritative;
     uint32_t v2_hello_count;
+    bool hello_response_pending; /* Explicit HELLO reply, independent of state commits. */
     uint32_t v2_committed_snapshots;
     uint32_t v2_committed_deltas;
     uint32_t v2_committed_configurations;

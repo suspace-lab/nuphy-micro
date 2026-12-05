@@ -33,18 +33,6 @@ private struct PendingBluetoothEnhancedUpdate: Sendable {
     let activeKeyCount: Int
 }
 
-private struct BluetoothV2CommitProof: Sendable {
-    let kind: UInt8
-    let digest: UInt16
-    let minimumCommitSequence: UInt32?
-    let snapshot: CodexMicroSnapshot?
-}
-
-private enum AgentWireV2CommitKind {
-    static let snapshot: UInt8 = 6
-    static let configuration: UInt8 = 8
-}
-
 private enum DiagnosticCounterCapturePhase {
     case before
     case after
@@ -97,74 +85,8 @@ struct DiagnosticCaptureGate {
     }
 }
 
-func agentWireNeedsAuthoritativeClear(
-    previous: [AgentWireState],
-    current: [AgentWireState]
-) -> Bool {
-    zip(previous, current).contains { old, new in
-        old != .off && new == .off
-    }
-}
-
-/// Legacy Agent Wire represents Complete/Error as events layered over its
-/// four-state base. A terminal task can therefore change while the projected
-/// base remains off (for example Complete -> Idle, or when a completed task
-/// moves to another slot). In those cases a delta cannot clear the old event;
-/// force an atomic snapshot so firmware drops every old overlay before
-/// replaying the terminal states at their new slots.
-func agentWireNeedsAuthoritativeSnapshot(
-    previous: CodexMicroSnapshot,
-    current: CodexMicroSnapshot
-) -> Bool {
-    let previousStates = previous.slots.map { state -> AgentWireState in
-        switch state {
-        case .thinking: .working
-        case .requiresInput: .waiting
-        case .error: .attention
-        default: .off
-        }
-    }
-    let currentStates = current.slots.map { state -> AgentWireState in
-        switch state {
-        case .thinking: .working
-        case .requiresInput: .waiting
-        case .error: .attention
-        default: .off
-        }
-    }
-    if agentWireNeedsAuthoritativeClear(previous: previousStates, current: currentStates) {
-        return true
-    }
-    return zip(previous.slots, current.slots).contains { old, new in
-        old != new && (old == .complete || old == .error ||
-                       new == .complete || new == .error)
-    }
-}
-
-/// Chooses between a committed v2 snapshot and a one-slot delta. Changing the
-/// active prefix is itself a snapshot boundary: the receiver applies config
-/// before state, so a slot that just moved outside the prefix cannot be sent
-/// as a rejected delta. Selection and all multi-slot changes stay atomic too.
-func agentWireV2NeedsSnapshot(
-    previous: CodexMicroSnapshot?,
-    current: CodexMicroSnapshot,
-    previousConfiguration: AgentWireV2Configuration?,
-    currentConfiguration: AgentWireV2Configuration,
-    snapshotSynced: Bool
-) -> Bool {
-    guard snapshotSynced, let previous else { return true }
-    guard previousConfiguration?.activeKeyCount == currentConfiguration.activeKeyCount else {
-        return true
-    }
-    if previous.selectedSlot != current.selectedSlot { return true }
-    let changedSlots = zip(previous.slots, current.slots)
-        .filter { $0 != $1 }
-        .count
-    return changedSlots != 1
-}
-
 /// Codex Micro can briefly publish an empty six-slot window while rebuilding
-/// its task-to-key mapping. V2 gives `unassigned` the stronger meaning
+/// its task-to-key mapping. `unassigned` carries the meaning
 /// "release this physical slot", so applying that window would visibly drop
 /// takeover even though the shim connection is still healthy. Preserve the
 /// last assigned snapshot until a non-empty window arrives or the source
@@ -181,31 +103,6 @@ func codexMicroShouldPreserveAssignedSnapshot(
         return false
     }
     return incoming.slots.allSatisfy { $0 == .unassigned }
-}
-
-/// A matching snapshot receipt proves more than transport delivery: its CRC16
-/// covers the active-key count, features, brightness, selection, synced bit,
-/// and all six slots. Do not leave an older configuration proof armed after
-/// accepting it, or that stale proof will later force a false recovery.
-func agentWireV2CommitReceiptSubsumesConfiguration(_ kind: UInt8) -> Bool {
-    kind == AgentWireV2CommitKind.snapshot
-}
-
-enum BluetoothV2ProofRecoveryAction: Equatable, Sendable {
-    case snapshot
-    case wakeAndSnapshot
-    case renegotiate
-}
-
-/// A missing low-rate input receipt means the device-side commit is unknown,
-/// not that the firmware dropped its rendered state. Escalate gradually so a
-/// noisy receipt channel cannot repeatedly expose the stock lighting layer.
-func bluetoothV2ProofRecoveryAction(failureCount: Int) -> BluetoothV2ProofRecoveryAction {
-    switch failureCount {
-    case ..<1: .snapshot
-    case 1: .wakeAndSnapshot
-    default: .renegotiate
-    }
 }
 
 struct AgentHeartbeatRecoveryPolicy {
@@ -228,7 +125,7 @@ struct AgentHeartbeatRecoveryPolicy {
         recoveryRequired = true
     }
 
-    /// v2 uses a commit-proof gate for configuration/snapshots and should not
+    /// State delivery uses a commit-proof gate and should not
     /// replay a full snapshot on a healthy periodic heartbeat. Recovery is
     /// requested only after an actual transport failure or proof timeout.
     mutating func takeRecoveryIfRequired() -> Bool {
@@ -236,116 +133,6 @@ struct AgentHeartbeatRecoveryPolicy {
         recoveryRequired = false
         successfulHeartbeats = 0
         return true
-    }
-}
-
-struct BluetoothDiagnosticHeartbeatPolicy {
-    static func shouldSendV2Heartbeat(
-        diagnosticCaptureActive: Bool,
-        diagnosticV2SessionPreserved: Bool,
-        v2Advertised: Bool,
-        v2Armed: Bool,
-        hasSnapshot: Bool
-    ) -> Bool {
-        v2Advertised && v2Armed && hasSnapshot &&
-            (!diagnosticCaptureActive || diagnosticV2SessionPreserved)
-    }
-}
-
-struct BluetoothFirmwareIdentity: Equatable, Sendable {
-    let bootId: UInt16
-    let buildId: UInt32
-    let capability: AgentDiagnosticWireCapability
-    let supportsAgentWireV2: Bool
-}
-
-enum BluetoothV2HelloAction: Equatable, Sendable {
-    case capabilityEvidence
-    case hardNegotiate
-}
-
-enum BluetoothV2RecoveryPhase: Equatable, Sendable {
-    case none
-    case softSnapshotPending(epoch: UInt64)
-    case softSnapshotSent(epoch: UInt64)
-    case hardNegotiating
-}
-
-/// Keeps host HID reconstruction separate from firmware protocol ownership.
-/// A recovering -> rebuilding -> ready sequence is one epoch and can claim at
-/// most one soft replay. Firmware identity evidence is intentionally unrelated
-/// to the diagnostics capture barrier.
-struct BluetoothV2RecoveryState: Equatable, Sendable {
-    private(set) var hostHIDEpoch: UInt64 = 0
-    private(set) var phase: BluetoothV2RecoveryPhase = .none
-    private(set) var lastFirmwareIdentity: BluetoothFirmwareIdentity?
-    private(set) var helloCount: UInt64 = 0
-    private(set) var coalescedHelloCount: UInt64 = 0
-    private(set) var softReplayCount: UInt64 = 0
-
-    @discardableResult
-    mutating func beginSoftRecovery() -> Bool {
-        switch phase {
-        case .softSnapshotPending, .softSnapshotSent, .hardNegotiating:
-            return false
-        case .none:
-            hostHIDEpoch &+= 1
-            phase = .softSnapshotPending(epoch: hostHIDEpoch)
-            return true
-        }
-    }
-
-    mutating func claimSoftReplay() -> Bool {
-        guard case .softSnapshotPending(let epoch) = phase else { return false }
-        phase = .softSnapshotSent(epoch: epoch)
-        softReplayCount &+= 1
-        return true
-    }
-
-    mutating func receiveHello(
-        identity: BluetoothFirmwareIdentity,
-        sessionArmed: Bool
-    ) -> BluetoothV2HelloAction {
-        helloCount &+= 1
-        defer { lastFirmwareIdentity = identity }
-
-        if let previous = lastFirmwareIdentity {
-            if previous == identity {
-                coalescedHelloCount &+= 1
-                return .capabilityEvidence
-            }
-            phase = .hardNegotiating
-            return .hardNegotiate
-        }
-
-        // The first capability response normally follows the App's initial
-        // HELLO. If the session is already armed (or a soft replay is active),
-        // it confirms that negotiation rather than starting a second one.
-        if sessionArmed || isSoftRecovery {
-            return .capabilityEvidence
-        }
-        phase = .hardNegotiating
-        return .hardNegotiate
-    }
-
-    mutating func beginHardNegotiation() {
-        phase = .hardNegotiating
-    }
-
-    mutating func acceptLatestSnapshotReceipt() {
-        switch phase {
-        case .softSnapshotSent, .hardNegotiating:
-            phase = .none
-        case .none, .softSnapshotPending:
-            break
-        }
-    }
-
-    var isSoftRecovery: Bool {
-        switch phase {
-        case .softSnapshotPending, .softSnapshotSent: true
-        case .none, .hardNegotiating: false
-        }
     }
 }
 
@@ -381,6 +168,13 @@ enum MonitoringSourcePriorityItem: String, CaseIterable, Identifiable, Sendable 
         case (.externalCCAM, .claudeCode): .ccamClaudeCode
         case (.codeIsland, .codex), (.codeIsland, .claudeCode): .codeIsland
         default: nil
+        }
+    }
+
+    func adoptedProviders(in activeSources: [AgentProviderID: AgentObservationSource]) -> [AgentProviderID] {
+        [AgentProviderID.codex, .claudeCode].filter { provider in
+            guard let compatibleSource = source(for: provider) else { return false }
+            return activeSources[provider] == compatibleSource
         }
     }
 
@@ -427,19 +221,21 @@ final class AppModel {
     var agentTasks: [CanonicalAgentTask] = []
     var physicalAgentKeySnapshot: PhysicalAgentKeySnapshot?
     var agentKeyTaskIDsByKey: [Int: String] = [:]
+    private(set) var completionAutoClearSeconds = CompletionAutoClearPreference.load()
+    private(set) var customTaskBindings = CustomTaskBindingPreference.load()
+    private(set) var hookTaskAllocationStrategy = HookTaskAllocationPreference.load()
     var agentKeyOverflowCount = 0
     var agentKeyManagedCount = PhysicalAgentKeySnapshot.keyCount
     /// The UI always models ten physical keys. This value is negotiated per
-    /// USB firmware session and remains six for the BLE v2 transport.
-    var agentKeySupportedCount = CodexMicroSnapshot.slotCount
-    var activeMonitoringSources: [AgentProviderID: AgentObservationSource] = [
-        .codex: .codexMicro,
-        .claudeCode: .nativeHooks,
-    ]
+    /// V3 firmware session. Discovery has no supported input keys.
+    var agentKeySupportedCount = 0
+    var activeMonitoringSources: [AgentProviderID: AgentObservationSource] = [:]
+    var sourceLastObservationAt: [AgentObservationSource: Date] = [:]
     var monitoringSourcePriority = MonitoringSourcePriorityItem.allCases
     var nativeHookInstallations: [AgentProvider: Bool] = [:]
     var nativeHookOperationProvider: AgentProvider?
     var nativeHookConfigurationMessage: String?
+    var nativeHookTriggers: [NativeHookTriggerRecord] = []
     var codeIslandWebhookURL = "http://127.0.0.1:48321/codeisland/events"
     var enhancedKeyboardStatus: EnhancedKeyboardStatus = .unavailable
     var enhancedKeyboardEnabled = false
@@ -459,6 +255,10 @@ final class AppModel {
     var diagnosticFirmwareDigest: String?
     var diagnosticCaptureId: UInt32?
     var diagnosticLastCaptureId: UInt32?
+    var physicalDiagnosticCaptureActive = false
+    var physicalDiagnosticCapture: PhysicalDiagnosticCapture?
+    @ObservationIgnored private var physicalDiagnosticExpected: [UInt8]?
+    @ObservationIgnored private var physicalDiagnosticRequestedAt = Date()
     var diagnosticLatestStateProof: AgentDiagnosticStateProof?
     var diagnosticLatestRenderProof: AgentDiagnosticRenderProof?
     var diagnosticExpectedState: AgentDiagnosticState?
@@ -482,11 +282,11 @@ final class AppModel {
         diagnosticCounterCapturePhase != nil
     }
     var canBeginDiagnosticCapture: Bool {
-        if bluetoothV3BootID != nil { return false }
+        if bluetoothV3BootID != nil { return bluetoothV3Responsive && diagnosticSupported && !physicalDiagnosticCaptureActive && bluetoothEnhancedAvailable }
         // Diagnostic schema v1 cannot express v3's sparse managed mask.
         // Do not present its legacy projection as a complete ten-key proof.
         if enhancedDeliveryTransport == .usb,
-           usbLightingCapability.protocolVersion == LightingPacketV3.version { return false }
+           usbLightingCapability.protocolVersion == LightingPacketV3.version { return usbLightingCapability.physicalDiagnostics && !physicalDiagnosticCaptureActive && enhancedDeviceReady }
         let transportReady = switch enhancedDeliveryTransport {
         case .usb: enhancedDeviceReady
         case .bluetooth: bluetoothEnhancedAvailable
@@ -511,12 +311,12 @@ final class AppModel {
     @ObservationIgnored private let integrationInstaller: IntegrationInstaller
     @ObservationIgnored private let enhancedKeyboard = EnhancedNuPhyHIDTransport()
     @ObservationIgnored private var keyboardConnectionTask: Task<Void, Never>?
-    @ObservationIgnored private var keyboardAgentKeyTask: Task<Void, Never>?
-    @ObservationIgnored private var keyboardEnhancedAcknowledgmentTask: Task<Void, Never>?
     @ObservationIgnored private var keyboardBatteryTask: Task<Void, Never>?
     @ObservationIgnored private var keyboardAgentWireTransmissionTask: Task<Void, Never>?
     @ObservationIgnored private var keyboardDiagnosticTask: Task<Void, Never>?
     @ObservationIgnored private var keyboardDiagnosticSymbolTask: Task<Void, Never>?
+    @ObservationIgnored private var nativeHookTriggerTask: Task<Void, Never>?
+    @ObservationIgnored private var ccamAvailabilityTask: Task<Void, Never>?
     @ObservationIgnored private var monitorRegistryTask: Task<Void, Never>?
     @ObservationIgnored private var agentAggregationTickTask: Task<Void, Never>?
     @ObservationIgnored private var diagnosticCaptureTimeoutTask: Task<Void, Never>?
@@ -530,30 +330,25 @@ final class AppModel {
     @ObservationIgnored private var enhancedBluetoothActiveAckPending = false
     @ObservationIgnored private var pendingBluetoothUpdate: PendingBluetoothEnhancedUpdate?
     @ObservationIgnored private var bluetoothUpdateRevisions = BluetoothEnhancedUpdateRevisions()
-    @ObservationIgnored private var lastBluetoothConfiguration: BluetoothEnhancedConfiguration?
-    /// v2 bootstraps compatibility. Ten-key v3 requires a validated capability
+    /// Ten-key V3 requires a validated capability
     /// HELLO and is never probed by sending new payloads to an old parser.
-    @ObservationIgnored private var bluetoothAgentWireV2Advertised = true
+    @ObservationIgnored private var bluetoothV3Responsive = false
+    @ObservationIgnored private var bluetoothV3Resume: (boot: UInt16, build: UInt32, delivery: BluetoothV3DeliveryState, events: BluetoothAgentKeyEventV3Filter)?
+    @ObservationIgnored private var bluetoothV3ForceRefresh = false
+    @ObservationIgnored private var physicalMappingIdentity: [Int: String]?
+    @ObservationIgnored private var physicalMappingMask: UInt16 = 0
+    @ObservationIgnored private var physicalMappingSwitching = false
+    @ObservationIgnored private var physicalMappingGeneration: UInt32 = 0
+    @ObservationIgnored private var bluetoothV3UseOriginalDiscovery = false
+    @ObservationIgnored private var bluetoothV3LastDiscovery: TimeInterval = -.infinity
     @ObservationIgnored private var bluetoothV3BootID: UInt16?
     @ObservationIgnored private var bluetoothV3BuildID: UInt32?
     @ObservationIgnored private var bluetoothV3Delivery = BluetoothV3DeliveryState()
     @ObservationIgnored private var bluetoothV3Events = BluetoothAgentKeyEventV3Filter()
-    @ObservationIgnored private var bluetoothAgentWireV2Armed = false
-    @ObservationIgnored private var bluetoothAgentWireV2SnapshotSynced = false
-    @ObservationIgnored private var lastBluetoothAgentWireV2Configuration: AgentWireV2Configuration?
-    @ObservationIgnored private var bluetoothAgentWireV2PendingProofs: [BluetoothV2CommitProof] = []
-    @ObservationIgnored private var bluetoothAgentWireV2ProofDeadline: TimeInterval = -.infinity
-    @ObservationIgnored private var bluetoothAgentWireV2ProofFailureCount = 0
-    @ObservationIgnored private var bluetoothAgentWireV2ForceWakeNextSnapshot = false
-    @ObservationIgnored private var bluetoothV2Recovery = BluetoothV2RecoveryState()
     @ObservationIgnored private var enhancedHeartbeatSupervisorGeneration: UInt64 = 0
     /// BLE uses the versioned compact six-slot snapshot as its authoritative
     /// state channel. Keep the last committed payload so periodic recovery can
     /// resend it with a fresh sequence number after a lost frame or reconnect.
-    @ObservationIgnored private var lastBluetoothLightingSnapshot: CodexMicroSnapshot?
-    @ObservationIgnored private var lastBluetoothLightingFeatures: LightingFeatureFlags = []
-    @ObservationIgnored private var lastAgentWireSnapshot: CodexMicroSnapshot?
-    @ObservationIgnored private var lastAgentWireMetadata: AgentWireMetadata?
     @ObservationIgnored private var agentAggregator = AgentStateAggregator()
     @ObservationIgnored private var agentAllocation = SlotAllocationResult(
         slots: Array(repeating: nil, count: PhysicalAgentKeySnapshot.keyCount),
@@ -567,7 +362,7 @@ final class AppModel {
     @ObservationIgnored private var systemWakeMonitor: SystemWakeMonitor?
     @ObservationIgnored private var isDeliveryReady = false
     @ObservationIgnored private var enhancedDeviceReady = false
-    @ObservationIgnored private var usbLightingCapability: EnhancedLightingCapability = .legacyV2
+    @ObservationIgnored private var usbLightingCapability: EnhancedLightingCapability = .v3
     @ObservationIgnored private var usbLightingDelivery = USBLightingDeliveryState()
     @ObservationIgnored private var enhancedGeneration = UInt32(
         truncatingIfNeeded: Int64(Date().timeIntervalSince1970 * 1_000)
@@ -595,11 +390,8 @@ final class AppModel {
     @ObservationIgnored private var diagnosticExpectedCounterNonce: UInt8?
     @ObservationIgnored private var diagnosticCounterSeriesNonce: UInt8?
     @ObservationIgnored private var diagnosticCounterRetryCount = 0
-    @ObservationIgnored private var diagnosticV2SessionPreserved = false
 
-    private var diagnosticCounterPageLimit: UInt8 {
-        bluetoothAgentWireV2Advertised ? 4 : 3
-    }
+    private var diagnosticCounterPageLimit: UInt8 { 4 }
 
     private static let enhancedEnabledKey = "enhancedKeyboardEnabled"
     private static let slotLightsKey = "enhancedSlotLightsEnabled"
@@ -608,8 +400,6 @@ final class AppModel {
     private static let brightnessKey = "enhancedBrightnessPercent"
     private static let diagnosticEngineeringFaultsEnabledKey = "diagnosticEngineeringFaultsEnabled"
     private static let diagnosticFaultInjectionKey = "diagnosticFaultInjection"
-    private static let codexMonitoringSourceKey = "codexMonitoringSource"
-    private static let claudeMonitoringSourceKey = "claudeMonitoringSource"
     private static let monitoringSourcePriorityKey = "monitoringSourcePriority"
     /// A BLE counters frame is 103 released HID symbols. On the real Air60 V2
     /// it takes roughly 6.8 seconds, and the first page may wait behind the
@@ -623,7 +413,6 @@ final class AppModel {
      * behind one coalesced receipt. Eight seconds was marginal on real BLE
      * and caused false hard recoveries; retain a bounded but realistic
      * end-to-end window. */
-    private static let bluetoothV2ProofTimeout: TimeInterval = 15
 
     init() {
         let defaults = UserDefaults.standard
@@ -651,9 +440,8 @@ final class AppModel {
         let sourcePriority = storedPriority
             + MonitoringSourcePriorityItem.allCases.filter { !storedPriority.contains($0) }
         monitoringSourcePriority = sourcePriority
-        let selectedMonitoringSources = Self.selectedMonitoringSources(for: sourcePriority)
-        activeMonitoringSources = selectedMonitoringSources
-        agentAggregator = AgentStateAggregator(activeSources: selectedMonitoringSources)
+        agentAggregator = AgentStateAggregator(sourcePriorities: Self.monitoringSourceOrders(for: sourcePriority))
+        agentAggregator.setSourceAvailable(false, source: .codexMicro)
 
         codexMicro = CodexMicroNativeShimController()
         let ccamSource = CcamMonitorSource()
@@ -669,6 +457,7 @@ final class AppModel {
         )
         agentCommandRouter = AgentCommandRouter(controllers: [
             CodexMicroAgentController(controller: codexMicro),
+            LocalTaskFocusController(),
         ])
         let helperURL = Bundle.main.bundleURL
             .appending(path: "Contents/Helpers/nuphy-hook-bridge")
@@ -676,6 +465,10 @@ final class AppModel {
         refreshNativeHookInstallations()
         codexMicro.onStatusChanged = { [weak self] status in
             self?.codexMicroStatus = status
+            self?.agentAggregator.setSourceAvailable(
+                status == .connected || self?.codexMicroSnapshotIsReplay == true, source: .codexMicro
+            )
+            self?.rebuildCanonicalAgentSnapshot()
             if !status.isRunning {
                 self?.brightnessControl.resetCodexScale()
             }
@@ -697,8 +490,6 @@ final class AppModel {
         codexMicroReplayAvailable = codexMicro.hasReplayFixture
         startEnhancedKeyboardObservers()
         startKeyboardConnectionObserver()
-        startKeyboardAgentKeyObserver()
-        startKeyboardEnhancedAcknowledgmentObserver()
         startKeyboardBatteryObserver()
         startKeyboardAgentWireTransmissionObserver()
         startKeyboardDiagnosticObserver()
@@ -750,6 +541,7 @@ final class AppModel {
 
         codexMicroSnapshotIsReplay = isReplay
         codexMicroSnapshot = snapshot
+        agentAggregator.setSourceAvailable(snapshot != nil, source: .codexMicro)
         if snapshot != nil {
             codexMicroReplayAvailable = true
         }
@@ -786,6 +578,10 @@ final class AppModel {
         order.remove(at: sourceIndex)
         order.insert(source, at: min(targetIndex, order.count))
         applyMonitoringSourcePriority(order)
+    }
+
+    func clearNativeHookTriggers() {
+        Task { [nativeHookMonitor] in await nativeHookMonitor.clearTriggerHistory() }
     }
 
     func refreshNativeHookInstallations() {
@@ -828,27 +624,18 @@ final class AppModel {
         }
     }
 
-    private static func selectedMonitoringSources(
+    static func monitoringSourceOrders(
         for priority: [MonitoringSourcePriorityItem]
-    ) -> [AgentProviderID: AgentObservationSource] {
-        var result: [AgentProviderID: AgentObservationSource] = [:]
-        for provider in [AgentProviderID.codex, .claudeCode] {
-            result[provider] = priority.lazy.compactMap { $0.source(for: provider) }.first
-        }
-        return result
+    ) -> [AgentProviderID: [AgentObservationSource]] {
+        Dictionary(uniqueKeysWithValues: [AgentProviderID.codex, .claudeCode].map { provider in
+            (provider, priority.compactMap { $0.source(for: provider) })
+        })
     }
 
     private func applyMonitoringSourcePriority(_ priority: [MonitoringSourcePriorityItem]) {
         monitoringSourcePriority = priority
         UserDefaults.standard.set(priority.map(\.rawValue), forKey: Self.monitoringSourcePriorityKey)
-        let selected = Self.selectedMonitoringSources(for: priority)
-        activeMonitoringSources = selected
-        for (provider, source) in selected {
-            agentAggregator.setActiveSource(source, for: provider)
-            let key = provider == .codex
-                ? Self.codexMonitoringSourceKey : Self.claudeMonitoringSourceKey
-            UserDefaults.standard.set(source.rawValue, forKey: key)
-        }
+        agentAggregator.setSourcePriorities(Self.monitoringSourceOrders(for: priority))
         rebuildCanonicalAgentSnapshot()
     }
 
@@ -856,6 +643,7 @@ final class AppModel {
     /// identifiers to the Agent Keys UI. Unsupported external sources remain
     /// read-only in the first release.
     func activateAgentTask(_ task: CanonicalAgentTask) {
+        integrationError = nil
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -863,9 +651,9 @@ final class AppModel {
                 agentAggregator.acknowledge(taskID: task.id)
                 rebuildCanonicalAgentSnapshot()
             } catch AgentCommandRouterError.unsupported {
-                integrationError = "This source does not support opening tasks yet."
+                integrationError = uiText("任务缺少终端定位信息，请产生一次新的 Hook 事件后重试。", "The task has no destination. Retry after a new Hook event.")
             } catch {
-                integrationError = "Could not open task: \(error.localizedDescription)"
+                integrationError = uiText("无法打开任务：", "Could not open task: ") + error.localizedDescription
             }
         }
     }
@@ -954,6 +742,8 @@ final class AppModel {
 
     func shutdown() {
         monitorRegistryTask?.cancel()
+        ccamAvailabilityTask?.cancel()
+        nativeHookTriggerTask?.cancel()
         agentAggregationTickTask?.cancel()
         Task { await monitorRegistry.stop() }
         disableEnhancedKeyboard(sendPacket: true, reason: .appShutdown)
@@ -997,14 +787,14 @@ final class AppModel {
         }
         guard providers != agentKeyProviders else { return }
         agentKeyProviders = providers
-        agentKeyManagedCount = providers.count
+        agentKeyManagedCount = currentManagedAgentKeys.count
         rebuildCanonicalAgentSnapshot()
     }
 
     var agentKeySyncText: String {
         guard isConnected else { return "Keyboard disconnected" }
         guard enhancedKeyboardEnabled else { return "App preview · enhancement off" }
-        if agentKeyProviders.keys.contains(where: { $0 >= agentKeySupportedCount }) {
+        if currentManagedAgentKeys.contains(where: { $0 >= agentKeySupportedCount }) {
             return "Firmware supports \(agentKeySupportedCount) of 10 keys"
         }
         return switch enhancedKeyboardStatus {
@@ -1053,26 +843,6 @@ final class AppModel {
             for await state in states {
                 guard !Task.isCancelled else { return }
                 self?.handleKeyboardConnection(state)
-            }
-        }
-    }
-
-    private func startKeyboardAgentKeyObserver() {
-        keyboardAgentKeyTask = Task { [weak self] in
-            guard let keys = await self?.keyboard.agentKeys() else { return }
-            for await slot in keys {
-                guard !Task.isCancelled else { return }
-                self?.handleBluetoothAgentKey(slot)
-            }
-        }
-    }
-
-    private func startKeyboardEnhancedAcknowledgmentObserver() {
-        keyboardEnhancedAcknowledgmentTask = Task { [weak self] in
-            guard let acknowledgments = await self?.keyboard.enhancedAcknowledgments() else { return }
-            for await active in acknowledgments {
-                guard !Task.isCancelled else { return }
-                self?.handleBluetoothAcknowledgment(active: active)
             }
         }
     }
@@ -1129,6 +899,21 @@ final class AppModel {
     }
 
     private func startMonitorRegistry() {
+        nativeHookTriggerTask = Task { [weak self, nativeHookMonitor] in
+            for await records in nativeHookMonitor.triggerSnapshots {
+                guard !Task.isCancelled else { return }
+                self?.nativeHookTriggers = records
+            }
+        }
+        ccamAvailabilityTask = Task { [weak self, ccamMonitorSource] in
+            for await status in ccamMonitorSource.statuses {
+                guard !Task.isCancelled, let self else { return }
+                for source in [AgentObservationSource.ccamCodex, .ccamClaudeCode] {
+                    agentAggregator.setSourceAvailable(status == .available, source: source)
+                }
+                rebuildCanonicalAgentSnapshot()
+            }
+        }
         monitorRegistryTask = Task { [weak self] in
             guard let self else { return }
             await monitorRegistry.start()
@@ -1146,7 +931,7 @@ final class AppModel {
         agentAggregationTickTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(for: .seconds(5))
+                    try await Task.sleep(for: .seconds(1))
                 } catch {
                     return
                 }
@@ -1176,13 +961,18 @@ final class AppModel {
         let previousPhysical = physicalAgentKeySnapshot
         let previousTaskIDs = agentKeyTaskIDsByKey
         let previousTasks = agentTasks
-        agentTasks = agentAggregator.tasks(now: now)
+        agentTasks = agentAggregator.tasks(now: now, completionAutoClearAfter: Double(completionAutoClearSeconds))
+        activeMonitoringSources = agentAggregator.activeSources
+        sourceLastObservationAt = agentAggregator.latestObservationTimes
         agentAllocation = SlotAllocationEngine(
             configuration: agentKeyAllocationConfiguration
         ).allocate(
             sessions: agentTasks.map(\.unifiedSession),
-            previous: agentAllocation
+            previous: agentAllocation,
+            hookStrategy: hookTaskAllocationStrategy == .custom ? nil : hookTaskAllocationStrategy,
+            unreadTaskIDs: Set(agentTasks.filter(\.unread).map { SourceSessionID(rawValue: $0.id) })
         )
+        agentKeyManagedCount = currentManagedAgentKeys.count
         agentKeyTaskIDsByKey = Dictionary(uniqueKeysWithValues: agentAllocation.assigned.map {
             ($0.key + 1, $0.session.id.rawValue)
         })
@@ -1195,7 +985,7 @@ final class AppModel {
         }
         physicalAgentKeySnapshot = try? agentAllocation.physicalAgentKeySnapshot(
             generation: 0,
-            managedKeys: Set(agentKeyProviders.keys),
+            managedKeys: currentManagedAgentKeys,
             selectedKey: selectedPhysicalKey
         )
 
@@ -1236,28 +1026,48 @@ final class AppModel {
         }
     }
 
+    func setCompletionAutoClearSeconds(_ seconds: Int) {
+        completionAutoClearSeconds = CompletionAutoClearPreference.clamp(seconds)
+        CompletionAutoClearPreference.save(completionAutoClearSeconds)
+        rebuildCanonicalAgentSnapshot()
+    }
+
+    func setHookTaskAllocationStrategy(_ strategy: HookTaskAllocationStrategy) {
+        guard strategy != hookTaskAllocationStrategy else { return }
+        hookTaskAllocationStrategy = strategy
+        HookTaskAllocationPreference.save(strategy)
+        rebuildCanonicalAgentSnapshot()
+    }
+
+    var currentManagedAgentKeys: Set<Int> {
+        hookTaskAllocationStrategy == .custom
+            ? Set(customTaskBindings.keys.map { $0 - 1 }) : Set(agentKeyProviders.keys)
+    }
+
+    func setCustomTaskBinding(_ taskID: String?, forKey key: Int) {
+        guard (1...10).contains(key) else { return }
+        var bindings = customTaskBindings
+        if let taskID {
+            guard agentTasks.contains(where: { $0.id == taskID }) else { return }
+            // A task owns one key. Moving it clears its previous position.
+            bindings = bindings.filter { $0.value != taskID }
+            bindings[key] = taskID
+        } else {
+            bindings.removeValue(forKey: key)
+        }
+        guard bindings != customTaskBindings else { return }
+        customTaskBindings = bindings
+        CustomTaskBindingPreference.save(bindings)
+        rebuildCanonicalAgentSnapshot()
+    }
+
     private var agentKeyAllocationConfiguration: SlotAllocationConfiguration {
-        let codexKeys = agentKeyProviders.keys.sorted().filter {
-            agentKeyProviders[$0] == .codex
+        if hookTaskAllocationStrategy == .custom {
+            return .customTaskKeys(Dictionary(uniqueKeysWithValues: customTaskBindings.map {
+                ($0.key - 1, SourceSessionID(rawValue: $0.value))
+            }), supportedKeyCount: agentKeySupportedCount)
         }
-        let partitions = [AgentProviderID.codex, .claudeCode].compactMap { provider in
-            let keys = agentKeyProviders.keys.sorted().filter { agentKeyProviders[$0] == provider }
-            return keys.isEmpty ? nil : SlotAllocationRule(keys: keys, provider: provider)
-        }
-        let fixedCodexSlots = codexKeys.prefix(CodexMicroSnapshot.slotCount).enumerated().map {
-            sourceSlot, physicalKey in
-            SlotAllocationRule(
-                keys: [physicalKey],
-                source: AgentObservationSource.codexMicro.rawValue,
-                sourceSlot: sourceSlot
-            )
-        }
-        return SlotAllocationConfiguration(
-            mode: .partitioned,
-            activeKeyCount: PhysicalAgentKeySnapshot.keyCount,
-            partitions: partitions,
-            fixed: fixedCodexSlots
-        )
+        return .physicalKeys(providers: agentKeyProviders, supportedKeyCount: agentKeySupportedCount)
     }
 
     private var agentDebugEnabled: Bool {
@@ -1274,10 +1084,24 @@ final class AppModel {
     }
 
     func beginDiagnosticCapture() {
+        if bluetoothV3Responsive || (enhancedDeliveryTransport == .usb && usbLightingCapability.physicalDiagnostics) {
+            guard canBeginDiagnosticCapture else { return }
+            physicalDiagnosticCaptureActive = true
+            physicalDiagnosticCapture = nil
+            diagnosticCapturedFirmwareBuildId = diagnosticFirmwareBuildId
+            diagnosticCapturedFirmwareBootId = diagnosticFirmwareBootId
+            diagnosticCapturedConnection = enhancedDeliveryTransport == .usb ? "usb" : "bluetooth"
+            diagnosticCaptureTimeoutTask?.cancel()
+            diagnosticCaptureTimeoutTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled else { return }
+                self?.physicalDiagnosticCaptureActive = false
+            }
+            captureDiagnosticSlot(0)
+            return
+        }
         guard canBeginDiagnosticCapture,
               let diagnosticTransport = enhancedDeliveryTransport else { return }
-        let synchronizationSnapshot = codexMicroSnapshot
-        let synchronizationFeatures = currentDiagnosticFeatures
         let captureId = UInt32.random(in: .min ... .max)
         diagnosticCaptureId = captureId
         diagnosticLastCaptureId = captureId
@@ -1315,7 +1139,6 @@ final class AppModel {
         diagnosticCounterRetryCount = 0
         diagnosticCounterTimeoutTask?.cancel()
         diagnosticCounterTimeoutTask = nil
-        diagnosticV2SessionPreserved = false
         diagnosticCaptureTimeoutTask?.cancel()
         diagnosticCaptureTimeoutTask = nil
         // Establish the capture identity before freezing S0/S1 so every
@@ -1338,27 +1161,9 @@ final class AppModel {
         Task { [weak self] in
             guard let self else { return }
             do {
-                if enhancedDeliveryTransport == .bluetooth,
-                   let synchronizationSnapshot {
-                    /* v2 is itself the authoritative six-state renderer. Keep
-                     * it installed during diagnostics so State/Render Proof
-                     * reflects the state that is actually on the LEDs. Legacy
-                     * firmware still uses the old barrier and synchronization
-                     * path below. */
-                    diagnosticV2SessionPreserved =
-                        bluetoothAgentWireV2Advertised && bluetoothAgentWireV2Armed
+                if enhancedDeliveryTransport == .bluetooth {
                     try await quiesceBluetoothDiagnostics()
-                    if !diagnosticV2SessionPreserved {
-                        let helloEpoch = diagnosticHelloEpoch
-                        try await synchronizeBluetoothForDiagnostic(
-                            synchronizationSnapshot,
-                            features: synchronizationFeatures
-                        )
-                        try await waitForDiagnosticHello(
-                            nonce: 0, after: helloEpoch, timeout: .seconds(12)
-                        )
-                    }
-            }
+                }
                 let txSequence = recordDiagnosticRequestPlan(wireNonce: beginNonce)
                 try await sendDiagnosticRequest(
                     kind: .begin,
@@ -1368,18 +1173,6 @@ final class AppModel {
                 )
                 startEnhancedHeartbeat()
             } catch {
-                if enhancedDeliveryTransport == .bluetooth {
-                    /* The barrier may have installed a legacy Agent snapshot
-                     * before BEGIN failed. Release that owner before the
-                     * normal compact path resumes; otherwise a failed capture
-                     * would leave a persistent terminal overlay behind. */
-                    if !diagnosticV2SessionPreserved {
-                        try? await keyboard.sendAgentControl(.release)
-                        lastAgentWireSnapshot = nil
-                        lastAgentWireMetadata = nil
-                    }
-                }
-                diagnosticV2SessionPreserved = false
                 diagnosticCounterCapturePhase = nil
                 diagnosticCaptureId = nil
                 diagnosticTrace.cancelCapture(id: captureId)
@@ -1485,73 +1278,42 @@ final class AppModel {
     /// update is still queued can legitimately observe a mixed generation.
     /// Waiting for the App queue, then sending both authoritative messages in
     /// order, makes the first State Proof describe the frozen capture input.
-    private func synchronizeBluetoothForDiagnostic(
-        _ snapshot: CodexMicroSnapshot,
-        features: LightingFeatureFlags
-    ) async throws {
-        if let transmission = enhancedBluetoothTransmissionTask {
-            await transmission.value
-        }
-        guard enhancedDeliveryTransport == .bluetooth,
-              bluetoothEnhancedAvailable else {
-            throw NuPhyHIDError.deviceNotConnected
-        }
-        let selectedKey = snapshot.selectedSlot.flatMap {
-            $0 < enhancedActiveKeyCount && snapshot.slots[$0] != .unassigned ? $0 : nil
-        }
-        let metadata = try AgentWireMetadata(
-            activeKeyCount: enhancedActiveKeyCount,
-            slotLights: features.contains(.slotLights),
-            statusBar: features.contains(.statusBar),
-            taskSwitching: features.contains(.taskSwitching),
-            selectedKey: selectedKey
-        )
-        let metadataSequence = recordDiagnosticPlan(
-            kind: .metadata,
-            reason: .connectionRecovery,
-            snapshot: snapshot
-        )
-        try await keyboard.sendAgentMetadata(metadata, txSequence: metadataSequence)
-        let snapshotSequence = recordDiagnosticPlan(
-            kind: .recoverySnapshot,
-            reason: .connectionRecovery,
-            snapshot: snapshot
-        )
-        try await keyboard.sendAgentRecoverySnapshot(
-            agentWireStates(snapshot), txSequence: snapshotSequence
-        )
-        for (key, state) in snapshot.slots.enumerated() {
-            let event: AgentWireEvent? = switch state {
-            case .complete: .complete
-            case .error: .error
-            default: nil
-            }
-            guard let event else { continue }
-            let eventSequence = recordDiagnosticPlan(
-                kind: .event,
-                reason: .connectionRecovery,
-                snapshot: snapshot
-            )
-            try await keyboard.sendAgentRecoveryEvent(
-                keyIndex: key,
-                event: event,
-                txSequence: eventSequence
-            )
-        }
-        lastAgentWireMetadata = metadata
-        lastAgentWireSnapshot = snapshot
-    }
+
 
     private func forceAuthoritativeEnhancedSnapshot() {
         guard enhancedKeyboardEnabled else { return }
         if enhancedDeliveryTransport == .bluetooth {
-            lastAgentWireSnapshot = nil
-            lastAgentWireMetadata = nil
         }
         sendEnhancedSnapshotIfPossible()
     }
 
     func captureDiagnosticSlot(_ slot: Int) {
+        if physicalDiagnosticCaptureActive {
+            guard (0..<10).contains(slot) else { return }
+            diagnosticNonce = (diagnosticNonce &+ 1) & 0x7F
+            diagnosticRequestedNonce = diagnosticNonce
+            diagnosticRequestedSlot = slot
+            physicalDiagnosticRequestedAt = Date()
+            physicalDiagnosticCapture = nil
+            if enhancedDeliveryTransport == .bluetooth {
+                physicalDiagnosticExpected = bluetoothV3Delivery.packet?.encode()
+            } else if let physical = physicalAgentKeySnapshot, let generation = enhancedActiveGeneration {
+                let snapshot = try? PhysicalAgentKeySnapshot(generation: generation, managedMask: physical.managedMask,
+                    states: physical.states, selectedKey: physical.selectedKey)
+                physicalDiagnosticExpected = snapshot.flatMap { try? LightingPacketV3.snapshot($0,
+                    features: currentDiagnosticFeatures, brightnessLevel: enhancedBrightnessLevel(for: physical)).encode() }
+            } else { physicalDiagnosticExpected = nil }
+            let nonce = diagnosticNonce
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    if enhancedDeliveryTransport == .usb {
+                        try enhancedKeyboard.sendAgentDiagnosticRequest(kind: .physicalCapture, option: slot, nonce: Int(nonce))
+                    } else { try await keyboard.queryPhysicalV3(nonce: nonce, key: UInt8(slot)) }
+                } catch { diagnosticExportMessage = error.localizedDescription }
+            }
+            return
+        }
         guard diagnosticSupported,
               diagnosticCaptureId != nil,
               diagnosticCounterCapturePhase == nil,
@@ -1731,6 +1493,19 @@ final class AppModel {
     }
 
     func exportDiagnosticSupportPackage() {
+        if let physicalDiagnosticCapture {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "NuphyMicro-physical-proof.json"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                encoder.dateEncodingStrategy = .iso8601
+                try encoder.encode(physicalDiagnosticCapture).write(to: url, options: .atomic)
+                diagnosticExportMessage = url.lastPathComponent
+            } catch { diagnosticExportMessage = error.localizedDescription }
+            return
+        }
         let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
         let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
         let appCommit = Bundle.main.object(forInfoDictionaryKey: "CFBundleGitCommit") as? String ?? "unknown"
@@ -1846,27 +1621,14 @@ final class AppModel {
         case .disconnected:
             recordDiagnosticConnection(.usb, connected: false)
             enhancedBluetoothActiveAckPending = false
-            lastBluetoothConfiguration = nil
-            lastBluetoothAgentWireV2Configuration = nil
-            bluetoothAgentWireV2Advertised = true
-            bluetoothAgentWireV2Armed = false
-            bluetoothAgentWireV2SnapshotSynced = false
-            bluetoothAgentWireV2PendingProofs.removeAll(keepingCapacity: true)
-            bluetoothAgentWireV2ProofDeadline = -.infinity
-            bluetoothAgentWireV2ProofFailureCount = 0
-            bluetoothAgentWireV2ForceWakeNextSnapshot = false
-            lastBluetoothLightingSnapshot = nil
-            lastBluetoothLightingFeatures = []
             enhancedDeviceReady = false
-            usbLightingCapability = .legacyV2
+            usbLightingCapability = .v3
             usbLightingDelivery = USBLightingDeliveryState()
-            agentKeySupportedCount = CodexMicroSnapshot.slotCount
+            agentKeySupportedCount = 0
             enhancedDisableGeneration = nil
             // Callback order can race with the BLE ready callback. Invalidate
             // unconditionally so even a USB-removal callback observed after
             // BLE selection forces one harmless authoritative BLE resend.
-            lastAgentWireSnapshot = nil
-            lastAgentWireMetadata = nil
             if enhancedDeliveryTransport == .usb {
                 // The USB mirror and Agent Wire share firmware state, but the
                 // App's BLE caches only describe what it last sent over BLE.
@@ -1880,12 +1642,13 @@ final class AppModel {
                 enhancedHeartbeatTask = nil
             }
             enhancedKeyboardStatus = bluetoothEnhancedAvailable ? .ready : .unavailable
+            rebuildCanonicalAgentSnapshot()
             sendEnhancedSnapshotIfPossible()
         case .probing:
             enhancedDeviceReady = false
-            usbLightingCapability = .legacyV2
+            usbLightingCapability = .v3
             usbLightingDelivery = USBLightingDeliveryState()
-            agentKeySupportedCount = CodexMicroSnapshot.slotCount
+            agentKeySupportedCount = 0
             enhancedKeyboardStatus = .probing
         case .connected(_, let lighting):
             recordDiagnosticConnection(.usb, connected: true)
@@ -1893,22 +1656,10 @@ final class AppModel {
             usbLightingCapability = lighting
             usbLightingDelivery = USBLightingDeliveryState()
             agentKeySupportedCount = lighting.keyCount
-            lastBluetoothConfiguration = nil
-            lastBluetoothAgentWireV2Configuration = nil
-            bluetoothAgentWireV2Advertised = true
-            bluetoothAgentWireV2Armed = false
-            bluetoothAgentWireV2SnapshotSynced = false
-            bluetoothAgentWireV2PendingProofs.removeAll(keepingCapacity: true)
-            bluetoothAgentWireV2ProofDeadline = -.infinity
-            bluetoothAgentWireV2ProofFailureCount = 0
-            bluetoothAgentWireV2ForceWakeNextSnapshot = false
-            lastBluetoothLightingSnapshot = nil
-            lastBluetoothLightingFeatures = []
+            rebuildCanonicalAgentSnapshot()
             // Entering USB invalidates the semantic meaning of cached BLE
             // delivery state. Clearing it here also covers USB -> BLE changes
             // where the Raw HID removal callback arrives after BLE is ready.
-            lastAgentWireSnapshot = nil
-            lastAgentWireMetadata = nil
             enhancedDeliveryTransport = nil
             enhancedHeartbeatTask?.cancel()
             enhancedHeartbeatTask = nil
@@ -1917,18 +1668,9 @@ final class AppModel {
         case .incompatible:
             recordDiagnosticConnection(.usb, connected: false, failed: true)
             enhancedDeviceReady = false
-            usbLightingCapability = .legacyV2
+            usbLightingCapability = .v3
             usbLightingDelivery = USBLightingDeliveryState()
-            agentKeySupportedCount = CodexMicroSnapshot.slotCount
-            lastBluetoothConfiguration = nil
-            lastBluetoothAgentWireV2Configuration = nil
-            bluetoothAgentWireV2Advertised = true
-            bluetoothAgentWireV2Armed = false
-            bluetoothAgentWireV2SnapshotSynced = false
-            bluetoothAgentWireV2PendingProofs.removeAll(keepingCapacity: true)
-            bluetoothAgentWireV2ProofDeadline = -.infinity
-            lastBluetoothLightingSnapshot = nil
-            lastBluetoothLightingFeatures = []
+            agentKeySupportedCount = 0
             enhancedActiveGeneration = nil
             enhancedDisableGeneration = nil
             enhancedHeartbeatTask?.cancel()
@@ -1981,58 +1723,25 @@ final class AppModel {
         }
     }
 
-    private func handleBluetoothAgentKey(_ slot: Int) {
-        guard bluetoothV3BootID == nil else { return }
-        guard enhancedKeyboardEnabled,
-              enhancedDeliveryTransport == .bluetooth,
-              enhancedActiveGeneration != nil,
-              (0..<PhysicalAgentKeySnapshot.keyCount).contains(slot) else { return }
-        routeAgentSelection(at: slot)
-    }
-
     private func routeAgentSelection(at key: Int) {
-        guard agentAllocation.slots.indices.contains(key),
+        guard (0..<agentKeySupportedCount).contains(key),
+              agentAllocation.slots.indices.contains(key),
               let assignment = agentAllocation.slots[key],
               let task = agentTasks.first(where: { $0.id == assignment.session.id.rawValue }) else {
             return
         }
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await agentCommandRouter.route(.select, to: task)
-                agentAggregator.acknowledge(taskID: task.id)
-                rebuildCanonicalAgentSnapshot()
-            } catch AgentCommandRouterError.unsupported {
-                hidLogger.debug(
-                    "No control source for canonical task \(task.id, privacy: .private(mask: .hash))"
-                )
-            } catch {
-                enhancedKeyboardStatus = .failed(error.localizedDescription)
-            }
-        }
-    }
-
-    private func handleBluetoothAcknowledgment(active: Bool) {
-        guard bluetoothV3BootID == nil else { return }
-        if active {
-            guard enhancedKeyboardEnabled,
-                  enhancedDeliveryTransport == .bluetooth else { return }
-            // A byte equal to the ACK usage can occur coincidentally in an
-            // unrelated HID input report. The enhanced firmware always follows
-            // a real active ACK with four battery digits, so keep syncing until
-            // that complete sequence proves the handshake is genuine.
-            enhancedBluetoothActiveAckPending = true
-            hidLogger.info("Bluetooth enhanced active ACK observed; awaiting battery proof")
-        } else if !enhancedKeyboardEnabled || enhancedActiveGeneration == nil {
-            enhancedBluetoothActiveAckPending = false
-            enhancedBluetoothAckTimeoutTask?.cancel()
-            enhancedBluetoothAckTimeoutTask = nil
-            enhancedKeyboardStatus = bluetoothEnhancedAvailable ? .ready : .unavailable
-        }
+        activateAgentTask(task)
     }
 
     private func sendEnhancedSnapshotIfPossible(allowZeroBrightness: Bool = false) {
         guard enhancedKeyboardEnabled else { return }
+        if !enhancedDeviceReady, bluetoothEnhancedAvailable, bluetoothV3BootID == nil {
+            enhancedDeliveryTransport = .bluetooth
+            enhancedKeyboardStatus = .probing
+            startEnhancedHeartbeat()
+            requestBluetoothV3Discovery()
+            return
+        }
         let usesPhysicalV3 = (enhancedDeviceReady &&
             usbLightingCapability.protocolVersion == LightingPacketV3.version) ||
             (!enhancedDeviceReady && bluetoothV3BootID != nil)
@@ -2064,7 +1773,17 @@ final class AppModel {
         }
         enhancedZeroBrightnessTask?.cancel()
         enhancedZeroBrightnessTask = nil
-        let generation = nextEnhancedGeneration()
+        let generation: UInt32
+        if bluetoothV3Responsive, let physical = physicalAgentKeySnapshot {
+            if physicalMappingIdentity != agentKeyTaskIDsByKey || physicalMappingMask != physical.managedMask ||
+                physicalMappingSwitching != enhancedSlotLightsEnabled {
+                physicalMappingGeneration = nextEnhancedGeneration()
+                physicalMappingIdentity = agentKeyTaskIDsByKey
+                physicalMappingMask = physical.managedMask
+                physicalMappingSwitching = enhancedSlotLightsEnabled
+            }
+            generation = physicalMappingGeneration
+        } else { generation = nextEnhancedGeneration() }
         let visibleSlots = sourceSnapshot.slots.enumerated().map { index, state in
             index < enhancedActiveKeyCount ? state : .unassigned
         }
@@ -2095,8 +1814,7 @@ final class AppModel {
         _ snapshot: CodexMicroSnapshot,
         features: LightingFeatureFlags
     ) {
-        guard usbLightingCapability.protocolVersion < LightingPacketV3.version ||
-              physicalAgentKeySnapshot != nil else { return }
+        guard physicalAgentKeySnapshot != nil else { return }
         // Keep the desired generation and supervisor even if the very first
         // write fails. The next tick retries a full snapshot until ACK proves it.
         enhancedActiveGeneration = snapshot.generation
@@ -2121,34 +1839,43 @@ final class AppModel {
                     features: features,
                     brightnessLevel: enhancedBrightnessLevel(for: physical)
                 ))
-            } else {
-                let packet = try LightingPacketV2.snapshot(
-                    snapshot,
-                    features: features,
-                    brightnessLevel: enhancedBrightnessLevel(for: snapshot),
-                    activeKeyCount: enhancedActiveKeyCount,
-                    triggerKeyPosition: nil
-                )
-                try enhancedKeyboard.send(packet)
+
             }
         } catch {
             enhancedKeyboardStatus = .failed(error.localizedDescription)
         }
     }
 
-    private func resetBluetoothV3() {
-        if bluetoothV3BootID != nil {
-            // A new HID epoch must send HELLO before v2 traffic. The device
-            // may still own the previous v3 generation after a soft rebuild.
-            bluetoothAgentWireV2Armed = false
-            lastBluetoothAgentWireV2Configuration = nil
-            bluetoothAgentWireV2PendingProofs.removeAll()
+    private func requestBluetoothV3Discovery() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard enhancedKeyboardEnabled, bluetoothEnhancedAvailable, !enhancedDeviceReady,
+              bluetoothV3BootID == nil, now - bluetoothV3LastDiscovery >= 3 else { return }
+        bluetoothV3LastDiscovery = now
+        let useOriginalOpcode = bluetoothV3UseOriginalDiscovery
+        bluetoothV3UseOriginalDiscovery.toggle()
+        Task { [weak self] in
+            guard let self else { return }
+            do { try await keyboard.sendAgentWireV3Hello(useOriginalOpcode: useOriginalOpcode) }
+            catch { enhancedKeyboardStatus = .failed(error.localizedDescription) }
         }
+    }
+
+    private func resetBluetoothV3(preservingMapping: Bool = false) {
+        if preservingMapping, bluetoothV3Responsive, let boot = bluetoothV3BootID, let build = bluetoothV3BuildID {
+            bluetoothV3Resume = (boot, build, bluetoothV3Delivery, bluetoothV3Events)
+        } else if !preservingMapping {
+            physicalDiagnosticCaptureActive = false
+            bluetoothV3Resume = nil
+            physicalMappingIdentity = nil
+        }
+        bluetoothV3Responsive = false
+        bluetoothV3LastDiscovery = -.infinity
+        bluetoothV3UseOriginalDiscovery = false
         bluetoothV3BootID = nil
         bluetoothV3BuildID = nil
         bluetoothV3Delivery = BluetoothV3DeliveryState()
         bluetoothV3Events = BluetoothAgentKeyEventV3Filter()
-        if !enhancedDeviceReady { agentKeySupportedCount = CodexMicroSnapshot.slotCount }
+        if !enhancedDeviceReady && bluetoothV3Resume == nil { agentKeySupportedCount = 0 }
     }
 
     private func sendBluetoothV3Update(_ update: PendingBluetoothEnhancedUpdate) async throws {
@@ -2157,16 +1884,18 @@ final class AppModel {
         if recovery == .renegotiate {
             hidLogger.error("BLE v3 proof repeatedly timed out; rediscovering firmware session")
             resetBluetoothV3()
-            invalidateBluetoothV2CommitProof()
-            // Retain this update (including an empty physical row) through the
-            // normal bootstrap. HELLO will enqueue the latest ten-key state.
-            try await sendBluetoothAgentWireV2Update(update)
+            requestBluetoothV3Discovery()
             return
         }
         let snapshot = try PhysicalAgentKeySnapshot(generation: update.snapshot.generation,
             managedMask: physical.managedMask, states: physical.states, selectedKey: physical.selectedKey)
         let packet = try LightingPacketV3.snapshot(snapshot, features: update.features,
             brightnessLevel: update.brightnessLevel, leaseSeconds: AgentWireV3Encoder.leaseSeconds)
+        let previousPacket = bluetoothV3Delivery.packet
+        if bluetoothV3Responsive, previousPacket == packet, recovery == nil, !bluetoothV3ForceRefresh {
+            if bluetoothV3Delivery.proofAt != nil { enhancedKeyboardStatus = .active }
+            return
+        }
         bluetoothV3Delivery.sending(packet, at: ProcessInfo.processInfo.systemUptime)
         enhancedKeyboardStatus = .syncing
         startEnhancedHeartbeat()
@@ -2178,7 +1907,13 @@ final class AppModel {
             reason: recovery == nil ? .stateChanged : .connectionRecovery, sourceGeneration: packet.generation,
             expectedDigest: String(format: "%04X", AgentWireV3Encoder.digest(packet)),
             selectedKey: packet.selectedKey), nowMs: now)
-        try await keyboard.sendAgentWireV3(packet, txSequence: txSequence)
+        if bluetoothV3Responsive {
+            if previousPacket == nil { try await keyboard.queryPhysicalV3(nonce: 0, key: 63) }
+            try await keyboard.sendAgentWireV3Update(packet, previous: previousPacket,
+                revision: bluetoothV3Delivery.revision,
+                forceRefresh: recovery != nil || bluetoothV3ForceRefresh, txSequence: txSequence)
+            bluetoothV3ForceRefresh = false
+        } else { try await keyboard.sendAgentWireV3(packet, txSequence: txSequence) }
     }
 
     private func sendBluetoothEnhancedSnapshot(
@@ -2244,64 +1979,8 @@ final class AppModel {
                         startEnhancedHeartbeat()
                         continue
                     }
-                    let diagnosticCaptureActive = diagnosticCaptureId != nil ||
-                        diagnosticCounterCapturePhase != nil
-                    let diagnosticAgentPathActive = lastAgentWireSnapshot != nil &&
-                        diagnosticCaptureActive
-                    /* A diagnostic barrier may temporarily use the legacy
-                     * Agent Wire on this same LED channel. The normal BLE
-                     * path must release that overlay even when brightness and
-                     * configuration are unchanged; otherwise the heartbeat
-                     * supervisor would keep sending legacy traffic after the
-                     * six-state snapshot becomes authoritative. Keep the
-                     * overlay only while an evidence capture explicitly owns
-                     * the legacy channel. */
-                    if lastAgentWireSnapshot != nil && !diagnosticAgentPathActive {
-                        try await keyboard.sendAgentControl(.release)
-                        lastAgentWireSnapshot = nil
-                        lastAgentWireMetadata = nil
-                    }
-
-                    if diagnosticCaptureActive {
-                        /* Agent Wire and the compact BLE codec both consume
-                         * the same LED register. During a proof capture the
-                         * legacy path owns that channel; do not clock even a
-                         * compact configuration frame into it. The latest
-                         * configuration and six-state snapshot are replayed
-                         * after END releases the diagnostic barrier. */
-                        if diagnosticAgentPathActive {
-                            let metadata = try AgentWireMetadata(
-                                activeKeyCount: update.activeKeyCount,
-                                slotLights: update.features.contains(.slotLights),
-                                statusBar: update.features.contains(.statusBar),
-                                taskSwitching: update.features.contains(.taskSwitching),
-                                selectedKey: update.snapshot.selectedSlot.flatMap {
-                                    $0 < update.activeKeyCount &&
-                                        update.snapshot.slots[$0] != .unassigned ? $0 : nil
-                                }
-                            )
-                            if metadata != lastAgentWireMetadata {
-                                let txSequence = recordDiagnosticPlan(
-                                    kind: .metadata,
-                                    reason: .featureChanged,
-                                    snapshot: update.snapshot
-                                )
-                                try await keyboard.sendAgentMetadata(
-                                    metadata, txSequence: txSequence
-                                )
-                                lastAgentWireMetadata = metadata
-                            }
-                            try await sendAgentWireUpdate(update.snapshot)
-                        }
-                        startEnhancedHeartbeat()
-                        continue
-                    }
-
-                    try await sendBluetoothAgentWireV2Update(update)
-                    /* v2 is the sole Bluetooth production protocol. HELLO is
-                     * sent immediately for every new App/HID epoch, so a stale
-                     * owner from a process that died before RELEASE cannot
-                     * deadlock capability discovery. */
+                    enhancedKeyboardStatus = .syncing
+                    requestBluetoothV3Discovery()
                     startEnhancedHeartbeat()
                 } catch {
                     enhancedKeyboardStatus = .failed(error.localizedDescription)
@@ -2311,8 +1990,7 @@ final class AppModel {
                          * receiver. The same transmission task retries it
                          * after a short backoff; this avoids a dead supervisor
                          * without spinning on a permanently broken HID path. */
-                        bluetoothV2Recovery.beginSoftRecovery()
-                        if bluetoothV3BootID != nil { resetBluetoothV3() }
+                        if bluetoothV3BootID != nil { resetBluetoothV3(preservingMapping: true) }
                         // A newer desired mapping may have arrived during the
                         // failed await. Never replace it with this stale retry.
                         if pendingBluetoothUpdate == nil { pendingBluetoothUpdate = update }
@@ -2324,252 +2002,6 @@ final class AppModel {
                 }
             }
         }
-    }
-
-    /// Sends the sole Bluetooth production protocol. A configuration is sent
-    /// once per armed session; ordinary one-slot changes are a committed delta,
-    /// while selected/reordered snapshots remain atomic across all six slots.
-    private func sendBluetoothAgentWireV2Update(
-        _ update: PendingBluetoothEnhancedUpdate
-    ) async throws {
-        guard bluetoothV3BootID == nil else { return }
-        if !bluetoothAgentWireV2Armed {
-            bluetoothV2Recovery.beginHardNegotiation()
-            let helloSequence = recordDiagnosticPlan(
-                kind: .hello,
-                reason: .connectionRecovery,
-                snapshot: update.snapshot
-            )
-            try await keyboard.sendAgentWireV2Hello(txSequence: helloSequence)
-            bluetoothAgentWireV2Armed = true
-            lastBluetoothAgentWireV2Configuration = nil
-        }
-
-        let configuration = try AgentWireV2Configuration(
-            activeKeyCount: update.activeKeyCount,
-            features: update.features,
-            brightnessLevel: update.brightnessLevel
-        )
-        let previousConfiguration = lastBluetoothAgentWireV2Configuration
-        let configurationChanged = configuration != previousConfiguration
-        if configurationChanged {
-            /* Firmware coalesces low-rate receipts. Keep only the newest
-             * configuration expectation for the same reason snapshot proofs
-             * are coalesced below. */
-            bluetoothAgentWireV2PendingProofs.removeAll {
-                $0.kind == AgentWireV2CommitKind.configuration
-            }
-            let proof = BluetoothV2CommitProof(
-                kind: AgentWireV2CommitKind.configuration,
-                digest: AgentWireV2Encoder.configurationDigest(configuration),
-                minimumCommitSequence: diagnosticFirmwareCommitSequence,
-                snapshot: nil
-            )
-            bluetoothAgentWireV2PendingProofs.append(proof)
-            bluetoothAgentWireV2ProofDeadline =
-                ProcessInfo.processInfo.systemUptime + Self.bluetoothV2ProofTimeout
-            let configurationSequence = recordDiagnosticPlan(
-                kind: .metadata,
-                reason: .featureChanged,
-                snapshot: update.snapshot
-            )
-            try await keyboard.sendAgentWireV2Configuration(
-                activeKeyCount: configuration.activeKeyCount,
-                features: configuration.features,
-                brightnessLevel: configuration.brightnessLevel,
-                txSequence: configurationSequence
-            )
-            lastBluetoothAgentWireV2Configuration = configuration
-        }
-
-        /* A newer snapshot may have arrived while the comparatively slow
-         * configuration frame was in flight. Do not send an older state delta
-         * or snapshot after it; the coalesced outer loop will immediately send
-         * the newest revision with the same configuration ordering. */
-        guard bluetoothUpdateRevisions.isCurrent(update.revision) else { return }
-        /* BEGIN may establish the legacy diagnostic owner while the v2
-         * configuration write is in flight. Respect that barrier before
-         * clocking any state payload into the shared LED register. */
-        guard diagnosticCaptureId == nil,
-              diagnosticCounterCapturePhase == nil else { return }
-
-        let previous = lastBluetoothLightingSnapshot
-        let shouldSnapshot = agentWireV2NeedsSnapshot(
-            previous: previous,
-            current: update.snapshot,
-            previousConfiguration: previousConfiguration,
-            currentConfiguration: configuration,
-            snapshotSynced: bluetoothAgentWireV2SnapshotSynced
-        )
-
-        if shouldSnapshot {
-            /* REGRESSION GUARD: a receiver may commit several authoritative snapshots while
-             * their low-rate descriptor receipts are draining. Only the
-             * newest snapshot remains meaningful; retaining every superseded
-             * proof would make a valid latest receipt look like a missing
-             * receipt and force an unnecessary recovery. Configuration proofs
-             * are coalesced at enqueue and are subsumed by a matching snapshot
-             * receipt because that digest includes the complete configuration. */
-            bluetoothAgentWireV2PendingProofs.removeAll {
-                $0.kind == AgentWireV2CommitKind.snapshot
-            }
-            let proof = BluetoothV2CommitProof(
-                kind: AgentWireV2CommitKind.snapshot,
-                digest: AgentWireV2Encoder.stateDigest(
-                    snapshot: update.snapshot, configuration: configuration
-                ),
-                minimumCommitSequence: diagnosticFirmwareCommitSequence,
-                snapshot: update.snapshot
-            )
-            bluetoothAgentWireV2PendingProofs.append(proof)
-            bluetoothAgentWireV2ProofDeadline =
-                ProcessInfo.processInfo.systemUptime + Self.bluetoothV2ProofTimeout
-            let forceWake = bluetoothAgentWireV2ForceWakeNextSnapshot
-            bluetoothAgentWireV2ForceWakeNextSnapshot = false
-            let snapshotSequence = recordDiagnosticPlan(
-                kind: forceWake
-                    ? .recoverySnapshot : .snapshot,
-                reason: forceWake
-                    ? .periodicRecovery : .initialSync,
-                snapshot: update.snapshot
-            )
-            if forceWake {
-                try await keyboard.sendAgentWireV2RecoverySnapshot(
-                    update.snapshot, txSequence: snapshotSequence
-                )
-            } else {
-                try await keyboard.sendAgentWireV2Snapshot(
-                    update.snapshot, txSequence: snapshotSequence
-                )
-            }
-        } else if let previous {
-            for (slot, state) in update.snapshot.slots.enumerated()
-            where state != previous.slots[slot] {
-                let deltaSequence = recordDiagnosticPlan(
-                    kind: .delta,
-                    reason: .stateChanged,
-                    snapshot: update.snapshot
-                )
-                try await keyboard.sendAgentWireV2Delta(
-                    slot: slot, state: state, txSequence: deltaSequence
-                )
-            }
-        }
-        /* A SetReport succeeding is not a device-side commit. Snapshot
-         * authority is set only by a matching firmware receipt (kind + digest
-         * + a newer commit sequence); deltas remain intentionally ACK-free and
-         * are corrected by an authoritative recovery after a real failure. */
-        if shouldSnapshot {
-            bluetoothAgentWireV2SnapshotSynced = false
-        }
-        lastBluetoothLightingSnapshot = update.snapshot
-        lastBluetoothLightingFeatures = update.features
-        lastBluetoothConfiguration = update.configuration
-        hidLogger.info(
-            "Sent Agent Wire v2 Bluetooth update: generation=\(update.snapshot.generation), snapshot=\(shouldSnapshot)"
-        )
-    }
-
-    private func sendAgentWireUpdate(_ snapshot: CodexMicroSnapshot) async throws {
-        let states = agentWireStates(snapshot)
-        if let previous = lastAgentWireSnapshot {
-            let previousStates = agentWireStates(previous)
-            let requiresAuthoritativeSnapshot =
-                agentWireNeedsAuthoritativeSnapshot(previous: previous, current: snapshot)
-            if requiresAuthoritativeSnapshot {
-                /* A lost working -> off delta leaves the firmware's old blue
-                 * state behind. Complete/Error are persistent task states, so
-                 * a slot move or terminal -> idle transition must also clear
-                 * the old event even though both projected legacy states are
-                 * off. Make terminal changes authoritative and bootstrap-safe;
-                 * ordinary active-state changes continue to use deltas. */
-                let txSequence = recordDiagnosticPlan(
-                    kind: .recoverySnapshot,
-                    reason: .terminalClear,
-                    snapshot: snapshot
-                )
-                try await keyboard.sendAgentRecoverySnapshot(states, txSequence: txSequence)
-                hidLogger.info(
-                    "Sent authoritative Agent wire terminal snapshot: generation=\(snapshot.generation)"
-                )
-            } else {
-                for key in states.indices where states[key] != previousStates[key] {
-                    let txSequence = recordDiagnosticPlan(
-                        kind: .delta,
-                        reason: .stateChanged,
-                        snapshot: snapshot
-                    )
-                    try await keyboard.sendAgentDelta(
-                        keyIndex: key, state: states[key], txSequence: txSequence
-                    )
-                }
-                hidLogger.info("Sent Agent wire delta update: generation=\(snapshot.generation)")
-            }
-            for key in snapshot.slots.indices where snapshot.slots[key] != previous.slots[key] {
-                switch snapshot.slots[key] {
-                case .complete:
-                    hidLogger.info(
-                        "Sending Agent completion event: key=\(key + 1), generation=\(snapshot.generation)"
-                    )
-                    let txSequence = recordDiagnosticPlan(
-                        kind: .event,
-                        reason: .transientEvent,
-                        snapshot: snapshot
-                    )
-                    try await keyboard.sendAgentRecoveryEvent(
-                        keyIndex: key, event: .complete, txSequence: txSequence
-                    )
-                case .error:
-                    hidLogger.info(
-                        "Sending Agent error event: key=\(key + 1), generation=\(snapshot.generation)"
-                    )
-                    let txSequence = recordDiagnosticPlan(
-                        kind: .event,
-                        reason: .transientEvent,
-                        snapshot: snapshot
-                    )
-                    try await keyboard.sendAgentRecoveryEvent(
-                        keyIndex: key, event: .error, txSequence: txSequence
-                    )
-                default:
-                    break
-                }
-            }
-        } else {
-            let txSequence = recordDiagnosticPlan(
-                kind: .snapshot, reason: .initialSync, snapshot: snapshot
-            )
-            try await keyboard.sendAgentSnapshot(states, txSequence: txSequence)
-            for key in snapshot.slots.indices {
-                if snapshot.slots[key] == .complete {
-                    hidLogger.info(
-                        "Sending initial Agent completion event: key=\(key + 1), generation=\(snapshot.generation)"
-                    )
-                    let eventSequence = recordDiagnosticPlan(
-                        kind: .event,
-                        reason: .transientEvent,
-                        snapshot: snapshot
-                    )
-                    try await keyboard.sendAgentRecoveryEvent(
-                        keyIndex: key, event: .complete, txSequence: eventSequence
-                    )
-                } else if snapshot.slots[key] == .error {
-                    hidLogger.info(
-                        "Sending initial Agent error event: key=\(key + 1), generation=\(snapshot.generation)"
-                    )
-                    let eventSequence = recordDiagnosticPlan(
-                        kind: .event,
-                        reason: .transientEvent,
-                        snapshot: snapshot
-                    )
-                    try await keyboard.sendAgentRecoveryEvent(
-                        keyIndex: key, event: .error, txSequence: eventSequence
-                    )
-                }
-            }
-            hidLogger.info("Sent atomic Agent wire snapshot: generation=\(snapshot.generation)")
-        }
-        lastAgentWireSnapshot = snapshot
     }
 
     private func agentWireStates(_ snapshot: CodexMicroSnapshot) -> [AgentWireState] {
@@ -2667,12 +2099,10 @@ final class AppModel {
         case .control: .heartbeat
         case .metadata: .metadata
         case .diagnosticRequest: .diagnosticRequest
-        case .v2Hello: .hello
-        case .v2Snapshot: .snapshot
-        case .v2RecoverySnapshot: .recoverySnapshot
-        case .v2Delta: .delta
-        case .v2Configuration: .bluetoothConfiguration
-        case .v2Control: .heartbeat
+        case .v3Hello: .hello
+        case .v3Delta: .delta
+        case .v3Refresh: .recoverySnapshot
+        case .v3Query: .stateProof
         case .v3Snapshot: .snapshot
         case .v3Heartbeat: .heartbeat
         case .v3Release: .release
@@ -2733,53 +2163,6 @@ final class AppModel {
         return sequence
     }
 
-    private func handleBluetoothV2CommitReceipt(_ receipt: AgentDiagnosticCommitReceipt) {
-        guard receipt.kind == AgentWireV2CommitKind.configuration ||
-              receipt.kind == AgentWireV2CommitKind.snapshot else {
-            return
-        }
-        guard let index = bluetoothAgentWireV2PendingProofs.firstIndex(where: { proof in
-            proof.kind == receipt.kind && proof.digest == receipt.stateDigest &&
-                agentWireCommitSequenceIsNewer(
-                    receipt.commitSequence, than: proof.minimumCommitSequence
-                )
-        }) else {
-            hidLogger.info(
-                "Ignoring unmatched Agent Wire v2 commit receipt: kind=\(receipt.kind), seq=\(receipt.commitSequence), digest=\(String(format: "%04X", receipt.stateDigest), privacy: .public)"
-            )
-            return
-        }
-        let proof = bluetoothAgentWireV2PendingProofs.remove(at: index)
-        if proof.kind == AgentWireV2CommitKind.snapshot {
-            /* The snapshot digest covers the installed configuration as well
-             * as selection and all six slots. A matching committed snapshot
-             * therefore also proves its prerequisite configuration, even if
-             * that lower-priority receipt was coalesced by firmware. */
-            if agentWireV2CommitReceiptSubsumesConfiguration(proof.kind) {
-                bluetoothAgentWireV2PendingProofs.removeAll {
-                    $0.kind == AgentWireV2CommitKind.configuration
-                }
-            }
-            bluetoothAgentWireV2SnapshotSynced =
-                !bluetoothAgentWireV2PendingProofs.contains {
-                    $0.kind == AgentWireV2CommitKind.snapshot
-                }
-            if bluetoothAgentWireV2SnapshotSynced {
-                enhancedKeyboardStatus = .active
-                bluetoothAgentWireV2ProofFailureCount = 0
-                bluetoothAgentWireV2ForceWakeNextSnapshot = false
-                bluetoothV2Recovery.acceptLatestSnapshotReceipt()
-            }
-        }
-        if bluetoothAgentWireV2PendingProofs.isEmpty {
-            bluetoothAgentWireV2ProofDeadline = -.infinity
-        }
-        hidLogger.info(
-            "Agent Wire v2 commit proof accepted: kind=\(receipt.kind), seq=\(receipt.commitSequence), digest=\(String(format: "%04X", receipt.stateDigest), privacy: .public)"
-        )
-        startEnhancedHeartbeat()
-    }
-
     private func handleDiagnosticEvent(_ event: AgentDiagnosticDecodeEvent) {
         switch event {
         case .legacy:
@@ -2818,49 +2201,37 @@ final class AppModel {
                     diagnosticFirmwareBootId = hello.firmwareBootId
                     diagnosticFirmwareBuildId = hello.firmwareBuildId
                     if enhancedDeliveryTransport == .bluetooth {
-                        if hello.supportsAgentWireV3 && bluetoothEnhancedAvailable && !enhancedDeviceReady &&
-                            diagnosticCaptureId == nil && diagnosticCounterCapturePhase == nil {
-                            let changed = bluetoothV3BootID != hello.firmwareBootId || bluetoothV3BuildID != hello.firmwareBuildId
+                        if hello.supportsAgentWireV3 && bluetoothEnhancedAvailable && !enhancedDeviceReady {
+                            let changed = bluetoothV3BootID != hello.firmwareBootId || bluetoothV3BuildID != hello.firmwareBuildId || bluetoothV3Responsive != hello.supportsResponsiveV3
                             if changed {
-                                resetBluetoothV3()
+                                let resume = bluetoothV3Resume
+                                resetBluetoothV3(preservingMapping: resume != nil)
+                                bluetoothV3Responsive = hello.supportsResponsiveV3
+                                if let resume, resume.boot == hello.firmwareBootId,
+                                   resume.build == hello.firmwareBuildId, hello.supportsResponsiveV3 {
+                                    bluetoothV3Delivery = resume.delivery
+                                    bluetoothV3Events = resume.events
+                                    bluetoothV3ForceRefresh = true
+                                } else { physicalMappingIdentity = nil }
+                                bluetoothV3Resume = nil
                                 bluetoothV3BootID = hello.firmwareBootId
                                 bluetoothV3BuildID = hello.firmwareBuildId
                                 agentKeySupportedCount = 10
-                                bluetoothAgentWireV2PendingProofs.removeAll()
-                                bluetoothAgentWireV2SnapshotSynced = false
                                 enhancedBluetoothAckTimeoutTask?.cancel()
                                 enhancedBluetoothAckTimeoutTask = nil
+                                rebuildCanonicalAgentSnapshot()
                                 sendEnhancedSnapshotIfPossible()
                             }
                             recordDiagnosticInbound(kind: .hello, wireNonce: frame.nonce,
                                 firmwareBootId: hello.firmwareBootId, capability: hello.capability)
                             return
                         }
-                        if bluetoothV3BootID != nil { resetBluetoothV3() }
-                        let identity = BluetoothFirmwareIdentity(
-                            bootId: hello.firmwareBootId,
-                            buildId: hello.firmwareBuildId,
-                            capability: hello.capability,
-                            supportsAgentWireV2: hello.supportsAgentWireV2
-                        )
-                        let action = bluetoothV2Recovery.receiveHello(
-                            identity: identity,
-                            sessionArmed: bluetoothAgentWireV2Armed
-                        )
-                        bluetoothAgentWireV2Advertised = true
-                        if hello.supportsAgentWireV2 && action == .hardNegotiate {
-                            invalidateBluetoothV2CommitProof()
-                            /* The compact snapshot that elicited this HELLO
-                             * was the compatibility bootstrap. Re-send the
-                             * current state through Agent Wire v2 now so the
-                             * next ordinary slot transition is a delta rather
-                             * than another multi-second compact frame. */
-                            sendEnhancedSnapshotIfPossible()
-                        } else if action == .capabilityEvidence {
-                            hidLogger.info(
-                                "Observed Agent Wire v2 capability HELLO: hidEpoch=\(self.bluetoothV2Recovery.hostHIDEpoch), helloCount=\(self.bluetoothV2Recovery.helloCount), coalescedCount=\(self.bluetoothV2Recovery.coalescedHelloCount), boot=\(hello.firmwareBootId), build=\(String(format: "%08X", hello.firmwareBuildId), privacy: .public)"
-                            )
+                        if bluetoothV3BootID != nil || bluetoothV3Resume != nil {
+                            resetBluetoothV3()
+                            rebuildCanonicalAgentSnapshot()
                         }
+                        enhancedKeyboardStatus = .unavailable
+
                     }
                     recordDiagnosticInbound(
                         kind: .hello,
@@ -2878,7 +2249,7 @@ final class AppModel {
                                bluetoothV3Delivery.packet?.generation == enhancedActiveGeneration {
                                 enhancedKeyboardStatus = .active
                             }
-                        } else { handleBluetoothV2CommitReceipt(receipt) }
+                        }
                     }
                     recordDiagnosticInbound(
                         kind: .commitReceipt,
@@ -2918,15 +2289,33 @@ final class AppModel {
                     let page = try AgentDiagnosticCounterPage(frame: frame)
                     recordDiagnosticInbound(kind: .counters, wireNonce: frame.nonce)
                     handleDiagnosticCounterPage(page)
+                case .physicalProof:
+                    guard physicalDiagnosticCaptureActive, frame.nonce == diagnosticRequestedNonce,
+                          diagnosticCapturedFirmwareBootId == diagnosticFirmwareBootId,
+                          diagnosticCapturedFirmwareBuildId == diagnosticFirmwareBuildId else { return }
+                    let proof = try PhysicalDiagnosticProof(frame: frame)
+                    guard proof.key == diagnosticRequestedSlot else { return }
+                    physicalDiagnosticCapture = PhysicalDiagnosticCapture(requestedAt: physicalDiagnosticRequestedAt,
+                        receivedAt: Date(), transport: diagnosticCapturedConnection ?? "unknown",
+                        firmwareBootID: diagnosticCapturedFirmwareBootId, firmwareBuildID: diagnosticCapturedFirmwareBuildId,
+                        expectedPacket: physicalDiagnosticExpected, wireFrame: frame.bytes, actualPacket: proof.packet.encode(),
+                        revision: proof.revision, active: proof.active, key: proof.key, enhancementRGB: proof.rgb)
                 case .agentKeyV3:
                     guard enhancedKeyboardEnabled, enhancedDeliveryTransport == .bluetooth,
                           bluetoothEnhancedAvailable, let boot = bluetoothV3BootID else { return }
                     let keyEvent = try BluetoothAgentKeyEventV3(frame: frame)
-                    guard keyEvent.generation == enhancedActiveGeneration else { return }
+                    hidLogger.notice("BLE v3 Agent Key received: key=\(keyEvent.key), generation=\(keyEvent.generation), boot=\(keyEvent.firmwareBootID)")
+                    guard keyEvent.generation == enhancedActiveGeneration else {
+                        hidLogger.notice("BLE v3 Agent Key rejected: mapping generation mismatch")
+                        return
+                    }
                     if bluetoothV3Events.accept(keyEvent, negotiated: true, firmwareBootID: boot,
                         provenSnapshot: bluetoothV3Delivery.provenSnapshot(at: ProcessInfo.processInfo.systemUptime),
                         taskSwitching: bluetoothV3Delivery.packet?.features.contains(.taskSwitching) == true) {
+                        hidLogger.notice("BLE v3 Agent Key accepted; routing task")
                         routeAgentSelection(at: keyEvent.key)
+                    } else {
+                        hidLogger.notice("BLE v3 Agent Key rejected: binding proof, sequence, boot or takeover gate")
                     }
                 case .traceChunk:
                     return
@@ -3136,24 +2525,8 @@ final class AppModel {
                     kind: .end, option: 0, nonce: nonce, txSequence: nil
                 )
                 guard enhancedDeliveryTransport == .bluetooth else { return }
-                /* END switches the firmware out of diagnostic mode. Release
-                 * only a legacy diagnostic owner, but never trust the old v2
-                 * armed/synced cache after a minute-long evidence window: a
-                 * delayed or lost heartbeat may already have expired firmware
-                 * authority. Re-arm with a proof-gated HELLO/config/snapshot so
-                 * App and firmware cannot disagree about takeover ownership. */
-                if !diagnosticV2SessionPreserved {
-                    try? await keyboard.sendAgentControl(.release)
-                    lastAgentWireSnapshot = nil
-                    lastAgentWireMetadata = nil
-                }
-                diagnosticV2SessionPreserved = false
-                if bluetoothAgentWireV2Advertised {
-                    invalidateBluetoothV2CommitProof()
-                    queueBluetoothV2Recovery()
-                } else {
-                    sendEnhancedSnapshotIfPossible()
-                }
+                bluetoothV3Delivery.requireRecovery()
+                sendEnhancedSnapshotIfPossible()
                 startEnhancedHeartbeat()
             }
         }
@@ -3252,8 +2625,6 @@ final class AppModel {
                 if let packet = try? LightingPacketV3.disable(generation: generation) {
                     try? enhancedKeyboard.send(packet)
                 }
-            } else if let packet = try? LightingPacketV2.disable(generation: generation) {
-                try? enhancedKeyboard.send(packet)
             }
         } else if enhancedDeliveryTransport == .bluetooth, bluetoothEnhancedAvailable {
             sendBluetoothDisable()
@@ -3299,62 +2670,6 @@ final class AppModel {
         }
     }
 
-    private func bluetoothV2CommitProofHasExpired() -> Bool {
-        !bluetoothAgentWireV2PendingProofs.isEmpty &&
-            ProcessInfo.processInfo.systemUptime >= bluetoothAgentWireV2ProofDeadline
-    }
-
-    /// Drop only the host-side v2 negotiation/commit state. The latest desired
-    /// snapshot is retained so the next queue pass can replay a fresh HELLO,
-    /// configuration, and authoritative snapshot instead of falling back to a
-    /// legacy frame that could paint stale LEDs.
-    private func invalidateBluetoothV2CommitProof() {
-        bluetoothV2Recovery.beginHardNegotiation()
-        bluetoothAgentWireV2Armed = false
-        bluetoothAgentWireV2SnapshotSynced = false
-        lastBluetoothAgentWireV2Configuration = nil
-        bluetoothAgentWireV2PendingProofs.removeAll(keepingCapacity: true)
-        bluetoothAgentWireV2ProofDeadline = -.infinity
-        bluetoothAgentWireV2ProofFailureCount = 0
-        bluetoothAgentWireV2ForceWakeNextSnapshot = false
-        enhancedKeyboardStatus = .syncing
-    }
-
-    /// Retry the latest authoritative state without discarding the negotiated
-    /// session. The firmware may already have committed it; keeping HELLO out
-    /// of the soft path preserves both its rendered state and animation phase.
-    private func prepareBluetoothV2SnapshotRetry(forceWake: Bool) {
-        bluetoothAgentWireV2SnapshotSynced = false
-        bluetoothAgentWireV2PendingProofs.removeAll {
-            $0.kind == AgentWireV2CommitKind.snapshot
-        }
-        if bluetoothAgentWireV2PendingProofs.isEmpty {
-            bluetoothAgentWireV2ProofDeadline = -.infinity
-        }
-        bluetoothAgentWireV2ForceWakeNextSnapshot = forceWake
-        enhancedKeyboardStatus = .syncing
-    }
-
-    private func queueBluetoothV2Recovery() {
-        guard bluetoothAgentWireV2Advertised,
-              let snapshot = lastBluetoothLightingSnapshot,
-              enhancedKeyboardEnabled,
-              enhancedDeliveryTransport == .bluetooth else { return }
-        let brightnessLevel = lastBluetoothAgentWireV2Configuration?.brightnessLevel
-            ?? brightnessControl.userProtocolLevel
-        let configuration = BluetoothEnhancedConfiguration(brightnessLevel: brightnessLevel)
-        let revision = bluetoothUpdateRevisions.enqueue()
-        enhancedActiveGeneration = snapshot.generation
-        queueBluetoothUpdate(.init(
-            revision: revision,
-            snapshot: snapshot,
-            features: lastBluetoothLightingFeatures,
-            brightnessLevel: brightnessLevel,
-            configuration: configuration,
-            activeKeyCount: enhancedActiveKeyCount
-        ))
-    }
-
     private func startEnhancedHeartbeat() {
         /* State-only generation updates can arrive more frequently than the
          * BLE heartbeat interval. Restarting the task for every update starves
@@ -3371,6 +2686,7 @@ final class AppModel {
                 }
             }
             var recoveryPolicy = AgentHeartbeatRecoveryPolicy()
+            var discoveryTicks = 0
             while !Task.isCancelled {
                 guard let self, enhancedKeyboardEnabled,
                       let transport = enhancedDeliveryTransport else { return }
@@ -3380,11 +2696,11 @@ final class AppModel {
                     return
                 }
                 guard enhancedKeyboardEnabled,
-                      let generation = enhancedActiveGeneration,
                       transport == enhancedDeliveryTransport else { return }
                 do {
                     switch transport {
                     case .usb:
+                        guard let generation = enhancedActiveGeneration else { continue }
                         guard enhancedDeviceReady else { return }
                         if usbLightingDelivery.needsSnapshot(at: ProcessInfo.processInfo.systemUptime) {
                             sendEnhancedSnapshotIfPossible(allowZeroBrightness: true)
@@ -3392,10 +2708,6 @@ final class AppModel {
                         }
                         if usbLightingCapability.protocolVersion >= LightingPacketV3.version {
                             try enhancedKeyboard.send(try LightingPacketV3.heartbeat(
-                                generation: generation
-                            ))
-                        } else {
-                            try enhancedKeyboard.send(try LightingPacketV2.heartbeat(
                                 generation: generation
                             ))
                         }
@@ -3418,110 +2730,12 @@ final class AppModel {
                             }
                             continue
                         }
-                        // v2's heartbeat is a small Agent Wire frame. Recover
-                        // its full snapshot before the firmware TTL.
-                        let stateUpdateInFlight = enhancedBluetoothTransmissionTask != nil ||
-                            pendingBluetoothUpdate != nil
-                        if bluetoothAgentWireV2Advertised,
-                           bluetoothV2CommitProofHasExpired(),
-                           !stateUpdateInFlight {
-                            let action = bluetoothV2ProofRecoveryAction(
-                                failureCount: bluetoothAgentWireV2ProofFailureCount
-                            )
-                            bluetoothAgentWireV2ProofFailureCount += 1
-                            switch action {
-                            case .snapshot:
-                                hidLogger.error(
-                                    "Agent Wire v2 commit proof timed out; retrying snapshot without renegotiation"
-                                )
-                                prepareBluetoothV2SnapshotRetry(forceWake: false)
-                            case .wakeAndSnapshot:
-                                hidLogger.error(
-                                    "Agent Wire v2 commit proof timed out again; waking parser and retrying snapshot"
-                                )
-                                prepareBluetoothV2SnapshotRetry(forceWake: true)
-                            case .renegotiate:
-                                hidLogger.error(
-                                    "Agent Wire v2 commit proof repeatedly timed out; renegotiating session"
-                                )
-                                invalidateBluetoothV2CommitProof()
-                            }
-                            queueBluetoothV2Recovery()
-                            continue
-                        }
-                        let requiresRecovery = bluetoothAgentWireV2Advertised
-                            ? recoveryPolicy.takeRecoveryIfRequired()
-                            : recoveryPolicy.nextSendRequiresRecovery(
-                                periodicInterval: enhancedKeyboardStatus == .syncing ? 3 : 10
-                            )
-                        let diagnosticCaptureActive = diagnosticCaptureId != nil ||
-                            diagnosticCounterCapturePhase != nil
-                        if BluetoothDiagnosticHeartbeatPolicy.shouldSendV2Heartbeat(
-                            diagnosticCaptureActive: diagnosticCaptureActive,
-                            diagnosticV2SessionPreserved: diagnosticV2SessionPreserved,
-                            v2Advertised: bluetoothAgentWireV2Advertised,
-                            v2Armed: bluetoothAgentWireV2Armed,
-                            hasSnapshot: lastBluetoothLightingSnapshot != nil
-                        ) {
-                            if requiresRecovery && !stateUpdateInFlight {
-                                /* Transport failure is a soft epoch. Preserve
-                                 * armed/configuration state and claim its sole
-                                 * LONG WAKE + latest authoritative snapshot. */
-                                if bluetoothV2Recovery.claimSoftReplay() {
-                                    prepareBluetoothV2SnapshotRetry(forceWake: true)
-                                    sendEnhancedSnapshotIfPossible()
-                                    continue
-                                }
-                            } else {
-                                try await keyboard.sendAgentWireV2Control(.heartbeat)
-                                hidLogger.info("Sent Agent Wire v2 heartbeat")
-                            }
-                        } else if let agentSnapshot = lastAgentWireSnapshot,
-                           diagnosticCaptureActive {
-                            if requiresRecovery && !stateUpdateInFlight {
-                                try await keyboard.sendAgentRecoverySnapshot(
-                                    agentWireStates(agentSnapshot)
-                                )
-                                /* A recovery snapshot intentionally clears the
-                                 * legacy event overlay. Replay persistent
-                                 * terminal states so diagnostic sessions (and
-                                 * older Agent Wire peers) do not lose Complete
-                                 * during periodic correction. */
-                                for (key, state) in agentSnapshot.slots.enumerated()
-                                where state == .complete || state == .error {
-                                    try await keyboard.sendAgentRecoveryEvent(
-                                        keyIndex: key,
-                                        event: state == .complete ? .complete : .error
-                                    )
-                                }
-                                hidLogger.info("Sent periodic Agent wire recovery snapshot")
-                            } else {
-                                try await keyboard.sendAgentControl(.heartbeat)
-                                hidLogger.info("Sent Agent wire heartbeat")
-                            }
-                        } else if lastAgentWireSnapshot != nil {
-                            /* A failed/expired diagnostic session can leave
-                             * the App cache behind even though its capture
-                             * flag is gone. Release that legacy diagnostic
-                             * owner, then re-arm the sole v2 production path. */
-                            try await keyboard.sendAgentControl(.release)
-                            lastAgentWireSnapshot = nil
-                            lastAgentWireMetadata = nil
-                            if !stateUpdateInFlight {
-                                invalidateBluetoothV2CommitProof()
-                                queueBluetoothV2Recovery()
-                            }
-                        } else if diagnosticCaptureActive {
-                            /* The BLE diagnostic barrier is still being
-                             * established. Do not clock a compact marker into
-                             * the same register before the Agent owner is
-                             * installed. */
-                            hidLogger.info("Skipped Bluetooth heartbeat while diagnostic barrier is active")
-                        } else if !stateUpdateInFlight,
-                                  lastBluetoothLightingSnapshot != nil,
-                                  enhancedDeliveryTransport == .bluetooth {
-                            invalidateBluetoothV2CommitProof()
-                            queueBluetoothV2Recovery()
+                        // Discovery carries no state and never takes over keys.
+                        discoveryTicks += 1
+                        if discoveryTicks >= 4, enhancedBluetoothTransmissionTask == nil,
+                           pendingBluetoothUpdate == nil {
+                            discoveryTicks = 0
+                            requestBluetoothV3Discovery()
                         }
                     }
                 } catch {
@@ -3532,11 +2746,8 @@ final class AppModel {
                      * polling or lost an earlier semantic packet. */
                     recoveryPolicy.recordFailure()
                     if bluetoothV3BootID != nil { bluetoothV3Delivery.requireRecovery() }
-                    bluetoothV2Recovery.beginSoftRecovery()
                     enhancedKeyboardStatus = .failed(error.localizedDescription)
-                    hidLogger.error(
-                        "Enhanced heartbeat failed; scheduling authoritative soft recovery: epoch=\(self.bluetoothV2Recovery.hostHIDEpoch), error=\(error.localizedDescription, privacy: .public)"
-                    )
+                    hidLogger.error("V3 heartbeat failed; waiting for recovery")
                 }
             }
         }
@@ -3546,6 +2757,7 @@ final class AppModel {
         sendPacket: Bool,
         reason: EnhancedKeyboardDisableReason
     ) {
+        physicalDiagnosticCaptureActive = false
         enhancedZeroBrightnessTask?.cancel()
         enhancedZeroBrightnessTask = nil
         enhancedHeartbeatTask?.cancel()
@@ -3561,8 +2773,6 @@ final class AppModel {
             do {
                 if usbLightingCapability.protocolVersion >= LightingPacketV3.version {
                     try enhancedKeyboard.send(try LightingPacketV3.disable(generation: generation))
-                } else {
-                    try enhancedKeyboard.send(try LightingPacketV2.disable(generation: generation))
                 }
                 enhancedDisableGeneration = generation
                 enhancedKeyboardStatus = .syncing
@@ -3575,19 +2785,6 @@ final class AppModel {
         }
         enhancedActiveGeneration = nil
         enhancedDeliveryTransport = nil
-        lastBluetoothConfiguration = nil
-        lastBluetoothAgentWireV2Configuration = nil
-        bluetoothAgentWireV2Advertised = true
-        bluetoothAgentWireV2Armed = false
-        bluetoothAgentWireV2SnapshotSynced = false
-        lastBluetoothLightingSnapshot = nil
-        lastBluetoothLightingFeatures = []
-        bluetoothAgentWireV2PendingProofs.removeAll(keepingCapacity: true)
-        bluetoothAgentWireV2ProofDeadline = -.infinity
-        bluetoothAgentWireV2ProofFailureCount = 0
-        bluetoothAgentWireV2ForceWakeNextSnapshot = false
-        lastAgentWireSnapshot = nil
-        lastAgentWireMetadata = nil
         enhancedKeyboardEnabled = false
         if reason.persistsDisabledPreference {
             UserDefaults.standard.set(false, forKey: Self.enhancedEnabledKey)
@@ -3607,20 +2804,6 @@ final class AppModel {
     /// soft epoch above and preserve firmware ownership/configuration/proofs.
     private func invalidateBluetoothDeliveryForHardNegotiation() {
         guard enhancedDeliveryTransport == .bluetooth else { return }
-        bluetoothV2Recovery.beginHardNegotiation()
-        lastBluetoothConfiguration = nil
-        lastBluetoothAgentWireV2Configuration = nil
-        bluetoothAgentWireV2Advertised = true
-        bluetoothAgentWireV2Armed = false
-        bluetoothAgentWireV2SnapshotSynced = false
-        lastBluetoothLightingSnapshot = nil
-        lastBluetoothLightingFeatures = []
-        bluetoothAgentWireV2PendingProofs.removeAll(keepingCapacity: true)
-        bluetoothAgentWireV2ProofDeadline = -.infinity
-        bluetoothAgentWireV2ProofFailureCount = 0
-        bluetoothAgentWireV2ForceWakeNextSnapshot = false
-        lastAgentWireSnapshot = nil
-        lastAgentWireMetadata = nil
         enhancedBluetoothActiveAckPending = false
         enhancedBluetoothAckTimeoutTask?.cancel()
         enhancedBluetoothAckTimeoutTask = nil
@@ -3632,24 +2815,13 @@ final class AppModel {
     }
 
     private func sendBluetoothDisable() {
+        physicalMappingIdentity = nil
         pendingBluetoothUpdate = nil
         let useV3 = bluetoothV3BootID != nil
         let releaseGeneration = nextEnhancedGeneration()
         bluetoothV3Delivery = BluetoothV3DeliveryState()
         enhancedKeyboardStatus = .syncing
-        /* Release using the negotiated protocol; legacy cleanup stays v2-only. */
-        bluetoothAgentWireV2Advertised = true
-        bluetoothAgentWireV2Armed = false
-        bluetoothAgentWireV2SnapshotSynced = false
-        lastBluetoothAgentWireV2Configuration = nil
-        bluetoothAgentWireV2PendingProofs.removeAll(keepingCapacity: true)
-        bluetoothAgentWireV2ProofDeadline = -.infinity
-        bluetoothAgentWireV2ProofFailureCount = 0
-        bluetoothAgentWireV2ForceWakeNextSnapshot = false
-        lastBluetoothLightingSnapshot = nil
-        lastBluetoothLightingFeatures = []
-        lastAgentWireSnapshot = nil
-        lastAgentWireMetadata = nil
+        // Release only a negotiated V3 session.
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -3658,14 +2830,7 @@ final class AppModel {
                     enhancedKeyboardStatus = bluetoothEnhancedAvailable ? .ready : .unavailable
                     return
                 }
-                try await keyboard.sendAgentWireV2Control(.release)
-                /* Also clear a legacy diagnostic owner, if an interrupted
-                 * evidence capture left one behind. */
-                try? await keyboard.sendAgentControl(.release)
-                try await keyboard.send(.idle)
-                if enhancedKeyboardStatus == .syncing {
-                    enhancedKeyboardStatus = bluetoothEnhancedAvailable ? .ready : .unavailable
-                }
+                enhancedKeyboardStatus = .unavailable
             } catch {
                 enhancedKeyboardStatus = .failed(error.localizedDescription)
             }
@@ -3675,6 +2840,7 @@ final class AppModel {
     private func handleKeyboardConnection(_ state: NuPhyHIDConnectionState) {
         switch state {
         case .connected(_, .ready): break
+        case .connected(_, .recovering), .connected(_, .rebuilding): resetBluetoothV3(preservingMapping: true)
         default: resetBluetoothV3()
         }
         hidAccessState = NuPhyHIDTransport.accessState
@@ -3685,7 +2851,6 @@ final class AppModel {
                 endActiveDiagnosticSession(clearCapability: true)
             }
             if enhancedDeliveryTransport == .bluetooth {
-                bluetoothV2Recovery.beginSoftRecovery()
             }
             enhancedBluetoothActiveAckPending = false
             isConnected = false
@@ -3702,7 +2867,6 @@ final class AppModel {
             isDeliveryReady = false
             keyboardError = error.localizedDescription
             if enhancedDeliveryTransport == .bluetooth {
-                bluetoothV2Recovery.beginSoftRecovery()
             }
 
         case .connected(let productName, .rebuilding):
@@ -3711,7 +2875,6 @@ final class AppModel {
             isDeliveryReady = false
             keyboardError = nil
             if enhancedDeliveryTransport == .bluetooth {
-                bluetoothV2Recovery.beginSoftRecovery()
             }
 
         case .connected(let productName, .ready):
@@ -3721,27 +2884,18 @@ final class AppModel {
             isConnected = true
             isDeliveryReady = true
             keyboardError = nil
-            if shouldReplayState {
-                if enhancedDeliveryTransport == .bluetooth,
-                   bluetoothV2Recovery.claimSoftReplay() {
-                    prepareBluetoothV2SnapshotRetry(forceWake: true)
-                    hidLogger.info(
-                        "NuPhy Bluetooth HID recovery ready: epoch=\(self.bluetoothV2Recovery.hostHIDEpoch), type=soft, replayCount=\(self.bluetoothV2Recovery.softReplayCount)"
-                    )
-                } else {
-                    hidLogger.info("NuPhy Bluetooth keyboard HID session is ready")
-                }
-            }
+            if shouldReplayState { bluetoothV3Delivery.requireRecovery() }
+            rebuildCanonicalAgentSnapshot()
             sendEnhancedSnapshotIfPossible()
             if shouldReplayState && enhancedKeyboardEnabled && !enhancedDeviceReady && canonicalAgentSnapshot == nil {
                 enhancedDeliveryTransport = .bluetooth
-                Task { [weak self] in try? await self?.keyboard.sendAgentWireV2Hello() }
+                requestBluetoothV3Discovery()
+                startEnhancedHeartbeat()
             }
 
         case .unavailable(let error):
             recordDiagnosticConnection(.bluetooth, connected: false, failed: true)
             if enhancedDeliveryTransport == .bluetooth {
-                bluetoothV2Recovery.beginSoftRecovery()
             }
             isConnected = false
             isDeliveryReady = false

@@ -3,370 +3,163 @@ import AgentLightCore
 import AgentLightHID
 import SwiftUI
 
+/// Preserve the original film-to-vector introduction, then carry the same
+/// keyboard through the working pages with a shared geometry transition.
 struct KeyboardHomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Bindable var model: AppModel
-    @State private var videoPresented = false
+    @Namespace private var keyboardTransition
+    @State private var introPhase = IntroPhase.movie
     @State private var videoReady = false
-    @State private var mainInterfacePresented = false
-    @State private var menuPresented = false
-    @State private var destination: HomeDestination?
-    @State private var introStarted = false
+    @State private var interactionsReady = false
+    @Bindable var model: AppModel
     @State private var bindingStore = KeyboardBindingStore()
-    @State private var agentKeysTab = AgentKeysTab.keys
-
-    init(model: AppModel) {
-        self.model = model
-    }
+    @State private var page = KeyboardPage.keys
+    @AppStorage(AppLanguage.storageKey) private var language = AppLanguage.simplifiedChinese.rawValue
 
     var body: some View {
-        ZStack {
-            artworkBackground
-
-            poster
-                .opacity(posterIsVisible ? 1 : 0)
-                .allowsHitTesting(false)
-
-            if videoPresented {
-                transitionVideo
-            }
-
-            if mainInterfacePresented {
-                KeyboardInteractiveSurface(
-                    bindingStore: bindingStore,
-                    agentKeysFocused: destination == .agentKeys && agentKeysTab == .keys,
-                    snapshot: model.codexMicroSnapshot,
-                    agentTasks: model.agentTasks,
-                    taskIDsByKey: model.agentKeyTaskIDsByKey,
-                    lightingEnabled: model.enhancedKeyboardEnabled && model.enhancedSlotLightsEnabled,
-                    activeKeyCount: model.enhancedActiveKeyCount,
-                    brightnessPercent: model.enhancedBrightnessPercent
-                )
-
-                if menuPresented, destination == nil {
-                    HomeGlassMenu(
-                        onSelect: openDestination,
-                        onLaunchCodex: model.launchCodex,
-                        isCodexLaunched: model.codexMicroStatus.isRunning
-                    )
-                        .transition(.opacity.combined(with: .move(edge: .leading)))
+        GeometryReader { viewport in
+            ZStack {
+                artworkBackground
+                if introPhase != .ready || page != .keys {
+                    let scale = min(viewport.size.width / KeyboardLayout.referenceSize.width,
+                                    viewport.size.height / KeyboardLayout.referenceSize.height)
+                    KeyboardSceneView()
+                        .frame(width: KeyboardLayout.referenceSize.width * scale,
+                               height: KeyboardLayout.referenceSize.height * scale)
+                        .drawingGroup(opaque: true, colorMode: .nonLinear)
+                        .matchedGeometryEffect(id: "keyboard", in: keyboardTransition)
+                        .position(x: viewport.size.width * (page == .keys ? 0.5 : 0.64),
+                                  y: viewport.size.height * (page == .keys ? 0.5 : 0.66))
+                        .opacity(introPhase == .movie ? 0 : (page == .keys ? 1 : 0.07))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
-
-                if let destination {
-                    destinationOverlay(destination)
+                if introPhase == .movie {
+                    if let poster = KeyboardAnimationArtwork.poster, !videoReady {
+                        Image(nsImage: poster).resizable().aspectRatio(contentMode: .fit)
+                            .allowsHitTesting(false)
+                    }
+                    transitionVideo
+                }
+                if introPhase == .ready {
+                    mainInterface
+                        .allowsHitTesting(interactionsReady)
                         .transition(.opacity)
                 }
             }
+            .clipped()
         }
         .background(artworkBackground)
         .preferredColorScheme(.light)
+        .environment(\.locale, AppLanguage(rawValue: language)?.locale ?? AppLanguage.simplifiedChinese.locale)
         .task {
-            guard !introStarted else { return }
-            introStarted = true
             model.setAgentKeyBindings(bindingStore.bindings)
-            await Task.yield()
-            beginIntro()
+            if reduceMotion { introPhase = .ready; interactionsReady = true }
         }
-        .onChange(of: bindingStore.bindings) {
-            model.setAgentKeyBindings(bindingStore.bindings)
+        .task(id: introPhase) {
+            guard introPhase == .settling else { return }
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            withAnimation(sceneAnimation) { introPhase = .ready }
         }
+        .task(id: introPhase == .ready) {
+            guard introPhase == .ready else { return }
+            if !reduceMotion { try? await Task.sleep(for: .milliseconds(820)) }
+            guard !Task.isCancelled else { return }
+            interactionsReady = true
+        }
+        .onChange(of: bindingStore.bindings) { model.setAgentKeyBindings(bindingStore.bindings) }
+        .onChange(of: page) { bindingStore.activeAssignment = nil }
+    }
+
+    private var artworkBackground: Color { Color(red: 251 / 255, green: 251 / 255, blue: 251 / 255) }
+    private var sceneAnimation: Animation? {
+        reduceMotion ? nil : .timingCurve(0.22, 0.78, 0.20, 1, duration: 0.82)
     }
 
     private var transitionVideo: some View {
         KeyboardVideoView(
             onReadyToDisplay: { videoReady = true },
-            onPlaybackCompleted: enterMainInterface,
-            onPlaybackFailed: { _ in enterMainInterface() }
+            onPlaybackCompleted: finishMovie,
+            onPlaybackFailed: { _ in finishMovie() }
         )
         .scaleEffect(1.012)
-        .mask {
-            Rectangle()
-                .padding(10)
-                .blur(radius: 22)
-        }
+        .mask { Rectangle().padding(10).blur(radius: 22) }
         .overlay(alignment: .top) {
-            LinearGradient(
-                stops: [
-                    .init(color: artworkBackground, location: 0),
-                    .init(color: artworkBackground, location: 0.16),
-                    .init(color: artworkBackground.opacity(0.70), location: 0.48),
-                    .init(color: .clear, location: 1),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: 132)
-            .allowsHitTesting(false)
+            LinearGradient(stops: [
+                .init(color: artworkBackground, location: 0),
+                .init(color: artworkBackground, location: 0.16),
+                .init(color: artworkBackground.opacity(0.70), location: 0.48),
+                .init(color: .clear, location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+            .frame(height: 132).allowsHitTesting(false)
         }
-        .opacity(videoReady && !mainInterfacePresented ? 1 : 0)
+        .opacity(videoReady ? 1 : 0)
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
-    @ViewBuilder
-    private func destinationOverlay(_ destination: HomeDestination) -> some View {
-        ZStack(alignment: .topLeading) {
-            SecondaryPageHeader(title: destination.title, onBack: returnHome)
-                .padding(.leading, 28)
-                .padding(.top, 22)
-
-            switch destination {
-            case .agentKeys:
-                AgentKeysView(model: model, bindingStore: bindingStore, tab: $agentKeysTab)
-            case .viaSettings:
-                ComingSoonPanel(
-                    title: "VIA Settings",
-                    detail: "VIA 键位与灯光配置将在这里接入。",
-                    symbol: "keyboard.badge.ellipsis"
-                )
-            case .option:
-                HomeOptionView(model: model)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    @ViewBuilder
-    private var poster: some View {
-        GeometryReader { proxy in
-            let imageRect = aspectFitRect(
-                contentSize: KeyboardAnimationArtwork.referenceSize,
-                in: proxy.size
-            )
-
-            if let image = KeyboardAnimationArtwork.poster {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: imageRect.width, height: imageRect.height)
-                    .position(x: imageRect.midX, y: imageRect.midY)
-            }
-        }
-    }
-
-    private func beginIntro() {
-        if reduceMotion {
-            enterMainInterface()
-        } else {
-            videoReady = false
-            videoPresented = true
-        }
-    }
-
-    private func enterMainInterface() {
-        guard !mainInterfacePresented else { return }
+    private func finishMovie() {
+        guard introPhase == .movie else { return }
         var transaction = Transaction()
         transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            videoPresented = false
-            videoReady = false
-            mainInterfacePresented = true
-        }
-        withAnimation(.easeOut(duration: reduceMotion ? 0 : 0.42)) {
-            menuPresented = true
-        }
+        withTransaction(transaction) { introPhase = .settling }
     }
 
-    private func openDestination(_ newDestination: HomeDestination) {
-        withAnimation(.easeInOut(duration: reduceMotion ? 0 : 0.28)) {
-            menuPresented = false
-            destination = newDestination
-        }
-    }
-
-    private func returnHome() {
-        withAnimation(.easeInOut(duration: reduceMotion ? 0 : 0.28)) {
-            destination = nil
-        }
-        Task { @MainActor in
-            if !reduceMotion {
-                try? await Task.sleep(for: .milliseconds(850))
+    private var mainInterface: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Nuphy Micro").font(.system(size: 19, weight: .semibold))
+                    Text(uiText("每个键，一个任务", "A task at every key"))
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                ForEach(KeyboardPage.allCases) { item in
+                    Button { withAnimation(sceneAnimation) { page = item } } label: {
+                        Text(item.title)
+                            .font(.system(size: 13, weight: page == item ? .semibold : .medium))
+                            .foregroundStyle(page == item ? Color.primary : .secondary)
+                            .padding(.horizontal, 15).padding(.vertical, 9)
+                            .background(page == item ? Color.black.opacity(0.055) : .clear, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(page == item ? .isSelected : [])
+                }
             }
-            guard destination == nil else { return }
-            withAnimation(.easeOut(duration: reduceMotion ? 0 : 0.34)) {
-                menuPresented = true
+            .padding(.horizontal, 32).padding(.top, 28).padding(.bottom, 14)
+            if page == .settings {
+                HomeOptionView(model: model)
+            } else {
+                AgentKeysView(
+                    model: model, bindingStore: bindingStore,
+                    tab: Binding(get: { page == .source ? .source : .keys },
+                                 set: { newTab in withAnimation(sceneAnimation) { page = newTab == .source ? .source : .keys } }),
+                    onSettings: { withAnimation(sceneAnimation) { page = .settings } },
+                    sceneNamespace: keyboardTransition
+                )
             }
         }
-    }
-
-    private var posterIsVisible: Bool {
-        if videoPresented { return !videoReady }
-        return !mainInterfacePresented
-    }
-
-    private var artworkBackground: Color {
-        Color(red: 251.0 / 255.0, green: 251.0 / 255.0, blue: 251.0 / 255.0)
-    }
-
-    private func aspectFitRect(contentSize: CGSize, in containerSize: CGSize) -> CGRect {
-        guard contentSize.width > 0, contentSize.height > 0,
-              containerSize.width > 0, containerSize.height > 0 else { return .zero }
-        let scale = min(containerSize.width / contentSize.width, containerSize.height / contentSize.height)
-        let size = CGSize(width: contentSize.width * scale, height: contentSize.height * scale)
-        return CGRect(
-            x: (containerSize.width - size.width) / 2,
-            y: (containerSize.height - size.height) / 2,
-            width: size.width,
-            height: size.height
-        )
     }
 }
 
-private enum HomeDestination: String, CaseIterable, Identifiable {
-    case agentKeys
-    case viaSettings
-    case option
+private enum IntroPhase { case movie, settling, ready }
 
-    var id: String { rawValue }
-
+private enum KeyboardPage: CaseIterable, Identifiable {
+    case keys, source, settings
+    var id: Self { self }
     var title: String {
         switch self {
-        case .agentKeys: "Agent Keys"
-        case .viaSettings: "VIA Settings"
-        case .option: "Option"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .agentKeys: "number"
-        case .viaSettings: "keyboard"
-        case .option: "slider.horizontal.3"
+        case .keys: uiText("键盘", "Keyboard")
+        case .source: uiText("来源", "Sources")
+        case .settings: uiText("设置", "Settings")
         }
     }
 }
 
-private struct HomeGlassMenu: View {
-    let onSelect: (HomeDestination) -> Void
-    let onLaunchCodex: () -> Void
-    let isCodexLaunched: Bool
-    @State private var hoveredDestination: HomeDestination?
-    @State private var launchCodexHovered = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(HomeDestination.allCases) { destination in
-                Button {
-                    onSelect(destination)
-                } label: {
-                    HStack(spacing: 13) {
-                        Image(systemName: destination.symbol)
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(width: 21)
-                        Text(destination.title)
-                            .font(.system(
-                                size: hoveredDestination == destination ? 20 : 16,
-                                weight: hoveredDestination == destination ? .semibold : .medium
-                            ))
-                            .animation(.spring(response: 0.24, dampingFraction: 0.78), value: hoveredDestination)
-                        Spacer(minLength: 18)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .opacity(hoveredDestination == destination ? 0.72 : 0.25)
-                    }
-                    .foregroundStyle(Color.black.opacity(hoveredDestination == destination ? 0.88 : 0.66))
-                    .padding(.horizontal, 17)
-                    .frame(width: 248, height: 56, alignment: .leading)
-                    .background(
-                        Color.white.opacity(hoveredDestination == destination ? 0.34 : 0.08),
-                        in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    hoveredDestination = hovering ? destination : (hoveredDestination == destination ? nil : hoveredDestination)
-                }
-            }
-
-            Divider()
-                .padding(.horizontal, 9)
-
-            Button(action: onLaunchCodex) {
-                HStack(spacing: 13) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(width: 21)
-                    Text(isCodexLaunched ? "Codex Launched" : "Launch Codex")
-                        .font(.system(
-                            size: launchCodexHovered ? 20 : 16,
-                            weight: launchCodexHovered ? .semibold : .medium
-                        ))
-                        .animation(.spring(response: 0.24, dampingFraction: 0.78), value: launchCodexHovered)
-                    Spacer(minLength: 18)
-                }
-                .foregroundStyle(Color.black.opacity(launchCodexHovered ? 0.88 : 0.66))
-                .padding(.horizontal, 17)
-                .frame(width: 248, height: 56, alignment: .leading)
-                .background(
-                    Color.white.opacity(launchCodexHovered ? 0.34 : 0.08),
-                    in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .disabled(isCodexLaunched)
-            .onHover { launchCodexHovered = $0 }
-        }
-        .padding(12)
-        .frame(width: 272, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(Color.white.opacity(0.62), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.10), radius: 24, y: 10)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .padding(.leading, 26)
-    }
-}
-
-private struct SecondaryPageHeader: View {
-    let title: String
-    let onBack: () -> Void
-
-    var body: some View {
-        Button(action: onBack) {
-            HStack(spacing: 10) {
-                Image(systemName: "arrow.left")
-                    .font(.system(size: 14, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 17, weight: .semibold))
-            }
-            .foregroundStyle(Color.black.opacity(0.82))
-            .padding(.horizontal, 13)
-            .frame(height: 40)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay { Capsule().stroke(Color.white.opacity(0.7), lineWidth: 1) }
-            .shadow(color: .black.opacity(0.07), radius: 12, y: 5)
-        }
-        .buttonStyle(.plain)
-        .help("返回主界面")
-    }
-}
-
-private struct ComingSoonPanel: View {
-    let title: String
-    let detail: String
-    let symbol: String
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 28, weight: .medium))
-            Text(title).font(.system(size: 18, weight: .semibold))
-            Text(detail)
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-        }
-        .padding(32)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(Color.white.opacity(0.7), lineWidth: 1)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
+/// Uses the same saved language as the application menu.
+func uiText(_ chinese: String, _ english: String) -> String {
+    AppLanguage.current == .simplifiedChinese ? chinese : english
 }
 
 private struct HomeOptionView: View {
@@ -380,15 +173,15 @@ private struct HomeOptionView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text("Settings")
+                Text(uiText("设置", "Settings"))
                     .font(.system(size: 27, weight: .semibold))
                     .padding(.bottom, 2)
 
-                optionSection("Agent") {
+                optionSection(uiText("Agent", "Agent")) {
                     optionActionRow(
                         "Codex Micro",
                         detail: codexMicroDetail,
-                        actionTitle: model.codexMicroStatus.isRunning ? "Stop" : "Start"
+                        actionTitle: model.codexMicroStatus.isRunning ? uiText("停止", "Stop") : uiText("启动", "Start")
                     ) {
                         model.toggleCodexMicroNativeShim()
                     }
@@ -397,11 +190,11 @@ private struct HomeOptionView: View {
                     }
                 }
 
-                optionSection("Keyboard") {
+                optionSection(uiText("键盘", "Keyboard")) {
                     optionActionRow(
                         model.keyboardModel ?? "NuPhy Keyboard",
                         detail: keyboardConnectionDetail,
-                        actionTitle: model.hidAccessState == .denied ? "Allow Access" : "Check Again"
+                        actionTitle: model.hidAccessState == .denied ? uiText("允许访问", "Allow Access") : uiText("重新检测", "Check Again")
                     ) {
                         if model.hidAccessState == .denied {
                             model.requestHIDAccess()
@@ -411,8 +204,8 @@ private struct HomeOptionView: View {
                     }
                     Divider()
                     optionToggle(
-                        "Keyboard enhancement",
-                        detail: "Allow Nuphy Micro to control Agent key lighting.",
+                        uiText("键盘增强模式", "Keyboard enhancement"),
+                        detail: uiText("允许 Nuphy Micro 控制 Agent 状态灯。", "Allow Nuphy Micro to control Agent key lighting."),
                         isOn: Binding(
                             get: { model.enhancedKeyboardEnabled },
                             set: { model.setEnhancedKeyboardEnabled($0) }
@@ -421,16 +214,16 @@ private struct HomeOptionView: View {
                     Divider()
                     HStack(spacing: 14) {
                         optionLabel(
-                            "Bluetooth transmission",
-                            detail: "Full is faster; Safe improves compatibility with unstable links."
+                            uiText("蓝牙传输模式", "Bluetooth transmission"),
+                            detail: uiText("标准模式响应更快；连接不稳定时可选择兼容模式。", "Full is faster; Safe improves compatibility with unstable links.")
                         )
                         Spacer()
                         Picker("", selection: Binding(
                             get: { model.agentWireCapability },
                             set: { model.setAgentWireCapability($0) }
                         )) {
-                            Text("Full 8-bit").tag(AgentWireCapability.full8Bit)
-                            Text("Safe 5-bit").tag(AgentWireCapability.safe5Bit)
+                            Text(uiText("标准模式", "Full 8-bit")).tag(AgentWireCapability.full8Bit)
+                            Text(uiText("兼容模式", "Safe 5-bit")).tag(AgentWireCapability.safe5Bit)
                         }
                         .labelsHidden()
                         .frame(width: 120)
@@ -440,8 +233,8 @@ private struct HomeOptionView: View {
                     .opacity(model.enhancedKeyboardEnabled ? 1 : 0.5)
                     Divider()
                     optionToggle(
-                        "Number-row status lights",
-                        detail: "Show Agent state on the number row.",
+                        uiText("数字键状态灯", "Number-row status lights"),
+                        detail: uiText("在数字键上显示 Agent 状态。", "Show Agent state on the number row."),
                         isOn: Binding(
                             get: { model.enhancedSlotLightsEnabled },
                             set: { model.setEnhancedSlotLightsEnabled($0) }
@@ -450,8 +243,8 @@ private struct HomeOptionView: View {
                     )
                     Divider()
                     optionToggle(
-                        "Right status bar",
-                        detail: "Show the aggregate state of visible sessions.",
+                        uiText("右侧状态灯", "Right status bar"),
+                        detail: uiText("汇总显示当前任务的状态。", "Show the aggregate state of visible sessions."),
                         isOn: Binding(
                             get: { model.enhancedStatusBarEnabled },
                             set: { model.setEnhancedStatusBarEnabled($0) }
@@ -460,7 +253,7 @@ private struct HomeOptionView: View {
                     )
                     Divider()
                     HStack(spacing: 14) {
-                        optionLabel("Brightness", detail: "Number-row and status-bar output.")
+                        optionLabel(uiText("亮度", "Brightness"), detail: uiText("同时调整数字键和右侧状态灯的亮度。", "Number-row and status-bar output."))
                         Spacer()
                         Slider(
                             value: Binding(
@@ -479,15 +272,31 @@ private struct HomeOptionView: View {
                     .disabled(!model.enhancedKeyboardEnabled)
                     .opacity(model.enhancedKeyboardEnabled ? 1 : 0.5)
 
+                    Divider()
+                    HStack(spacing: 14) {
+                        optionLabel(uiText("完成绿灯自动消失", "Clear completed green lights"),
+                                    detail: uiText("完成后等待的秒数；0 表示不自动消失。长按跳转成功后立即清除。", "Seconds after completion; 0 disables the timeout. Successful long-press navigation clears immediately."))
+                        Spacer()
+                        TextField(uiText("秒", "Seconds"), value: Binding(
+                            get: { model.completionAutoClearSeconds },
+                            set: { model.setCompletionAutoClearSeconds($0) }
+                        ), format: .number.grouping(.never))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 75)
+                        .accessibilityLabel(uiText("完成绿灯持续秒数", "Completed green duration in seconds"))
+                        Text(uiText("秒", "sec"))
+                    }
+                    .padding(.vertical, 4)
+
                     if let error = model.keyboardError {
                         Divider()
                         optionError(error)
                     }
                 }
 
-                optionSection("App") {
+                optionSection(uiText("应用", "App")) {
                     HStack {
-                        optionLabel("Language", detail: "Choose the interface language.")
+                        optionLabel(uiText("语言", "Language"), detail: uiText("选择应用界面语言。", "Choose the interface language."))
                         Spacer()
                         Picker("", selection: $languageRawValue) {
                             ForEach(AppLanguage.allCases) { language in
@@ -500,7 +309,7 @@ private struct HomeOptionView: View {
                     .padding(.vertical, 4)
                     Divider()
                     optionToggle(
-                        "Launch at login",
+                        uiText("登录时启动", "Launch at login"),
                         detail: launchAtLoginDetail,
                         isOn: launchAtLoginBinding
                     )
@@ -509,20 +318,12 @@ private struct HomeOptionView: View {
                     }
                 }
             }
-            .padding(.top, 92)
+            .padding(.top, 8)
             .padding(.bottom, 32)
             .padding(.horizontal, 42)
         }
-        .frame(maxWidth: 650, maxHeight: .infinity, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(Color.white.opacity(0.68), lineWidth: 1)
-        }
-        .shadow(color: .black.opacity(0.08), radius: 24, y: 10)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-        .padding(.vertical, 22)
-        .padding(.trailing, 28)
+        .frame(maxWidth: 760, maxHeight: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: languageRawValue) {
             NotificationCenter.default.post(name: .nuphyMicroLanguageDidChange, object: nil)
         }
@@ -599,41 +400,41 @@ private struct HomeOptionView: View {
 
     private var codexMicroDetail: String {
         switch model.codexMicroStatus {
-        case .stopped: "Native Shim is stopped."
-        case .launching: "Starting Native Shim…"
-        case .waitingForChatGPT: "Waiting for ChatGPT."
-        case .connected: "Connected to the native six-slot source."
-        case .incompatible: "The current ChatGPT protocol is incompatible."
-        case .failed: "Native Shim failed to start."
+        case .stopped: uiText("Codex 状态来源已停止。", "Native Shim is stopped.")
+        case .launching: uiText("正在启动 Codex 状态来源…", "Starting Native Shim…")
+        case .waitingForChatGPT: uiText("等待 Codex 应用连接。", "Waiting for ChatGPT.")
+        case .connected: uiText("已连接 Codex，可接收最多六个任务的状态。", "Connected to the native six-slot source.")
+        case .incompatible: uiText("当前 Codex 版本暂不兼容。", "The current ChatGPT protocol is incompatible.")
+        case .failed: uiText("Codex 状态来源启动失败。", "Native Shim failed to start.")
         }
     }
 
     private var keyboardConnectionDetail: String {
-        if model.isConnected { return "Compatible keyboard connected. \(firmwareStatusDetail)" }
+        if model.isConnected { return uiText("已连接兼容键盘。", "Compatible keyboard connected. ") + firmwareStatusDetail }
         return switch model.hidAccessState {
-        case .unknown: "Checking for a compatible keyboard…"
-        case .denied: "Input Monitoring access is required."
-        case .granted: "No compatible keyboard found."
+        case .unknown: uiText("正在检测兼容键盘…", "Checking for a compatible keyboard…")
+        case .denied: uiText("需要输入监控权限。", "Input Monitoring access is required.")
+        case .granted: uiText("未发现兼容键盘。", "No compatible keyboard found.")
         }
     }
 
     private var firmwareStatusDetail: String {
         switch model.enhancedKeyboardStatus {
-        case .unavailable: "Enhanced firmware not detected."
-        case .probing: "Checking enhanced firmware."
-        case .ready: "Enhanced firmware ready."
-        case .syncing: "Synchronizing lighting."
-        case .active: "Enhanced lighting active."
-        case .incompatible: "Firmware is incompatible."
-        case .failed: "Enhanced connection failed."
+        case .unavailable: uiText("未检测到增强固件。", "Enhanced firmware not detected.")
+        case .probing: uiText("正在检测增强固件。", "Checking enhanced firmware.")
+        case .ready: uiText("增强固件已就绪。", "Enhanced firmware ready.")
+        case .syncing: uiText("正在同步灯光。", "Synchronizing lighting.")
+        case .active: uiText("增强灯光已启用。", "Enhanced lighting active.")
+        case .incompatible: uiText("固件不兼容。", "Firmware is incompatible.")
+        case .failed: uiText("增强连接失败。", "Enhanced connection failed.")
         }
     }
 
     private var launchAtLoginDetail: String {
         if launchAtLoginStatus == .requiresApproval {
-            return "Allow Nuphy Micro in System Settings > Login Items."
+            return uiText("请在系统设置 > 登录项中允许 Nuphy Micro。", "Allow Nuphy Micro in System Settings > Login Items.")
         }
-        return "Keep Nuphy Micro available from the menu bar after login."
+        return uiText("登录后自动启动，可从菜单栏打开。", "Keep Nuphy Micro available from the menu bar after login.")
     }
 
     private var launchAtLoginBinding: Binding<Bool> {
@@ -652,6 +453,7 @@ private struct HomeOptionView: View {
         )
     }
 }
+
 
 private enum KeyboardAnimationArtwork {
     static let referenceSize = CGSize(width: 2560, height: 1440)

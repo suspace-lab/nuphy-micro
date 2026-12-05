@@ -18,7 +18,7 @@ let socketPath = ProcessInfo.processInfo.environment["NUPHY_MICRO_HOOK_SOCKET"]
 let result = NativeHookBridgeClient.forward(
     provider: provider,
     eventName: normalized[1],
-    payload: payload,
+    payload: NativeHookFocusContext.enrich(payload),
     socketPath: socketPath
 )
 

@@ -402,13 +402,13 @@ struct AgentWireProbe {
         if usbExpected.features.contains(.slotLights) { features.insert(.slotLights) }
         if usbExpected.features.contains(.statusBar) { features.insert(.statusBar) }
         if usbExpected.features.contains(.taskSwitching) { features.insert(.taskSwitching) }
-        let packet = try LightingPacketV2.snapshot(
-            snapshot,
-            features: features,
-            brightnessLevel: 15,
-            activeKeyCount: usbExpected.activeKeyCount,
-            triggerKeyPosition: nil
+        let physical = try PhysicalAgentKeySnapshot(
+            generation: snapshot.generation,
+            managedMask: UInt16((1 << usbExpected.activeKeyCount) - 1),
+            states: slots.map { UnifiedAgentState(rawValue: String(describing: $0)) ?? .unassigned } + Array(repeating: .unassigned, count: 4),
+            selectedKey: selected
         )
+        let packet = try LightingPacketV3.snapshot(physical, features: features, brightnessLevel: 15)
         try transport.send(packet)
         guard case .acknowledgment = await waitForEnhancedInput(
             transport, timeout: .seconds(5), where: {

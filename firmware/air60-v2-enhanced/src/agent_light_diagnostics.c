@@ -177,8 +177,7 @@ uint8_t agent_diagnostic_encode_hello(
         (uint8_t)(transport->firmware_boot_id >> 8),
         (uint8_t)transport->capability,
         0, 0, 0, 0,
-        AGENT_DIAGNOSTIC_CAPABILITY_AGENT_WIRE_V2 |
-            AGENT_DIAGNOSTIC_CAPABILITY_CAPTURE | 0x04u,
+        AGENT_DIAGNOSTIC_CAPABILITY_CAPTURE | 0x0Cu,
     };
     write_u32(&payload[4], AGENT_DIAGNOSTIC_FIRMWARE_BUILD_ID);
     return agent_diagnostic_encode_frame(

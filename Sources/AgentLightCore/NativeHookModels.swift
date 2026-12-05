@@ -155,6 +155,7 @@ private func observation(
     for key in [
         "permission_mode", "approvals_reviewer", "approval_policy",
         "notification_type", "requires_human_input",
+        "host_bundle_id", "terminal_tty",
     ] where event.raw[key] != nil {
         metadata[key] = event.raw[key]
     }
@@ -164,6 +165,7 @@ private func observation(
         provider: event.provider,
         sessionID: event.sessionID,
         status: mapped.0,
+        title: event.raw.string("session_title", "thread_name", "title"),
         cwd: event.cwd,
         timestamp: event.timestamp,
         confidence: mapped.1,

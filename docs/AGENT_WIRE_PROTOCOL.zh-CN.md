@@ -1,11 +1,20 @@
-# Agent Wire 快速状态协议
+# Agent Wire v2 与 legacy 兼容协议
+
+> 2026-09-06：V2/compact/legacy 运行路径已退役。本文六键握手、回退与接管描述只保留为历史证据，
+> 当前 App/固件只运行 V3；能力缺失时零接管。普通键隔离、Caps Lock、原子提交与 fail-open 约束仍适用。
+> 当前协议见 [BLE V3](BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md) 与 [USB V3](LIGHTING_PROTOCOL_V3.zh-CN.md)。
+
 
 实机开发中遇到的回归、诊断证据和验证清单见
-[`AIR60_V2_AGENT_LIGHT_ENGINEERING_NOTES.zh-CN.md`](AIR60_V2_AGENT_LIGHT_ENGINEERING_NOTES.zh-CN.md)。
+[`AIR60_V2_AGENT_LIGHT_ENGINEERING_NOTES.zh-CN.md`](archive/AIR60_V2_AGENT_LIGHT_ENGINEERING_NOTES.zh-CN.md)。
 修改本协议时必须遵守
 [`DEVELOPMENT_STANDARD.zh-CN.md`](DEVELOPMENT_STANDARD.zh-CN.md) 中的协议演进、验证和 review 规范。
 
 本协议只使用 BLE HID Keyboard Output Report ID 1，不修改 nRF 固件、HID descriptor、Feature Report 或 Output Report ID 2。STM32 同时保存完整 `rf_led_raw`，标准锁灯逻辑只读取 `raw & 0x07`，Agent decoder 永远不占用 Caps Lock bit 1。
+
+本文的 metadata/delta/event 与 2-bit 编码属于 legacy，持久六态属于 v2。十键 v3 见
+[基础协议](BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md) 与 [responsive 修订](BLE_RESPONSIVE_V3.zh-CN.md)，
+不得跨版本套用帧格式、诊断 mirror 或延迟预算。
 
 ## 逻辑码
 
@@ -223,7 +232,7 @@ Counters page 使用同一个 nonce 和同一份冻结快照，最后一页记�
 snapshot/delta commit、expiration/release 与 last-update tick，防止分页发送期间的
 状态变化污染 before/after 差分。已开始的 framed response 保持原子边界；可选 legacy aggregate
 不得取消它。普通按键扫描和 Agent Wire RX 继续独立运行；snapshot ACK/HELLO 在当前
-framed response 完成后排队，不能用半帧抢占。只有显式 diagnostic END 是无损 session
+framed response 完成后排队，不能用半帧抢占。Agent Key 可以抢占低优先级诊断，并恢复未完成的控制帧意图；显式 diagnostic END 是无损 session
 barrier，可立即丢弃被取代的旧诊断帧且不增加 `droppedDiagnosticFrames`。抢占完成后
 固件必须回送 `HELLO` 并原样回显 END nonce；host 只有收到同 nonce HELLO 才能认为
 barrier 已成立，超时可以有界重发 END。其他真实拥塞或无法排队的诊断帧才计入该 counter。

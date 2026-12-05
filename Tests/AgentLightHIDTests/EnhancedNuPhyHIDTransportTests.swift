@@ -50,55 +50,21 @@ func enhancedHIDMatching() {
     ))
 }
 
-@Test("enhanced HID codec wraps v2 packets and decodes acknowledgments")
-func enhancedHIDCodecRoundTrip() throws {
-    let snapshot = try CodexMicroSnapshot(
-        generation: 9,
-        slots: [.idle, .thinking, .complete, .requiresInput, .error, .unassigned],
-        selectedSlot: 1
-    )
-    let packet = try LightingPacketV2.snapshot(
-        snapshot,
-        features: [.slotLights, .statusBar, .taskSwitching],
-        triggerKeyPosition: 90
-    )
-    let frame = EnhancedHIDFrameCodec.lighting(packet)
-    #expect(frame.count == 32)
-    #expect(frame[0...2] == [0x07, 0x00, 0x4e])
-    #expect(try LightingPacketV2.decode(Array(frame[3..<19])) == packet)
-
-    let acknowledgment = try LightingPacketV2(
-        kind: .acknowledgment,
-        generation: 9
-    )
-    var response = EnhancedHIDFrameCodec.lighting(acknowledgment)
-    #expect(EnhancedHIDFrameCodec.decode(response) == .acknowledgment(
-        generation: acknowledgment.generation,
-        protocolVersion: LightingPacketV2.version,
-        battery: nil
-    ))
-    response[19] = 73
-    response[20] = 1
-    response[21] = 0x42
-    #expect(EnhancedHIDFrameCodec.decode(response) == .acknowledgment(
-        generation: acknowledgment.generation,
-        protocolVersion: LightingPacketV2.version,
-        battery: .init(percent: 73, isCharging: true)
-    ))
-
-    response = EnhancedHIDFrameCodec.capabilityRequest()
-    response[3...6] = [UInt8(ascii: "N"), UInt8(ascii: "B"), 2, 16]
-    #expect(EnhancedHIDFrameCodec.decode(response) == .capability(
-        diagnostics: nil,
-        previousBLESessionSummary: nil,
-        lighting: .legacyV2
-    ))
+@Test("enhanced HID rejects V2 capability and acknowledgment")
+func enhancedHIDRejectsV2() throws {
+    var report = EnhancedHIDFrameCodec.capabilityRequest()
+    report[3...6] = [78, 66, 2, 16]
+    #expect(EnhancedHIDFrameCodec.decode(report) == nil)
+    let ack = try LightingPacketV2(kind: .acknowledgment, generation: 9)
+    report[0...2] = [7, 0, 0x4e]
+    report[3..<19] = ack.encode()[...]
+    #expect(EnhancedHIDFrameCodec.decode(report) == nil)
 }
 
-@Test("enhanced HID codec negotiates v3 without breaking the legacy v2 capability prefix")
+@Test("enhanced HID codec requires a complete v3 capability descriptor")
 func enhancedHIDV3CapabilityAndAcknowledgment() throws {
     var capability = EnhancedHIDFrameCodec.capabilityRequest()
-    capability[3...6] = [UInt8(ascii: "N"), UInt8(ascii: "B"), 2, 16]
+    capability[3...6] = [UInt8(ascii: "N"), UInt8(ascii: "B"), 3, 20]
     capability[17...20] = [
         EnhancedHIDFrameCodec.v3CapabilityMarker,
         LightingPacketV3.version,
@@ -111,11 +77,7 @@ func enhancedHIDV3CapabilityAndAcknowledgment() throws {
         lighting: .init(protocolVersion: 3, packetByteCount: 20, keyCount: 10)
     ))
     capability[20] = 11
-    guard case .capability(_, _, let fallback) = EnhancedHIDFrameCodec.decode(capability) else {
-        Issue.record("legacy prefix must remain valid")
-        return
-    }
-    #expect(fallback == .legacyV2)
+    #expect(EnhancedHIDFrameCodec.decode(capability) == nil)
 
     let acknowledgment = try LightingPacketV3(
         kind: .acknowledgment,
@@ -133,7 +95,8 @@ func enhancedHIDV3CapabilityAndAcknowledgment() throws {
 @Test("enhanced HID codec carries diagnostic capability and proof frames")
 func enhancedHIDDiagnosticCodec() throws {
     var capability = EnhancedHIDFrameCodec.capabilityRequest()
-    capability[3...6] = [UInt8(ascii: "N"), UInt8(ascii: "B"), 2, 16]
+    capability[3...6] = [UInt8(ascii: "N"), UInt8(ascii: "B"), 3, 20]
+    capability[17...20] = [0x33, 3, 20, 10]
     capability[8] = 1
     capability[9...12] = [0x1d, 0x08, 0x35, 0x01]
     capability[13...14] = [0x34, 0x12]
@@ -149,7 +112,7 @@ func enhancedHIDDiagnosticCodec() throws {
     #expect(hello?.capability == .auto)
     #expect(hello?.firmwareBuildId == 0x0135081d)
     #expect(summary == 0x2F)
-    #expect(lighting == .legacyV2)
+    #expect(lighting == .v3)
 
     let capture = try EnhancedDiagnosticRequest(kind: .capture, option: 4, nonce: 27)
     let request = EnhancedHIDFrameCodec.diagnosticRequest(capture)
@@ -186,7 +149,7 @@ func enhancedHIDDiagnosticCodec() throws {
 func enhancedAgentKeyEvent() {
     var event = Array(repeating: UInt8(0), count: 32)
     event[0] = 0xb6
-    event[1] = 2
+    event[1] = 3
     event[2] = 1
     event[3] = 4
     event[4] = 7

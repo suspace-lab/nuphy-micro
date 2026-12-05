@@ -77,6 +77,8 @@ cat >"$INFO_PLIST" <<PLIST
   <true/>
   <key>NSInputMonitoringUsageDescription</key>
   <string>Nuphy Micro reads only the reserved keyboard usages needed for Codex Micro task selection and never records ordinary keystrokes.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Nuphy Micro selects the Terminal, Otty or iTerm tab associated with your task when you open it or long-press its Agent key.</string>
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © 2026 Maige</string>
   <key>NSPrincipalClass</key>

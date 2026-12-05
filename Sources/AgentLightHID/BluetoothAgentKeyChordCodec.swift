@@ -25,6 +25,7 @@ public enum BluetoothAgentKeyChordCodec {
 }
 
 public struct BluetoothAgentKeyChordDecoder: Sendable {
+    private var fast = BluetoothFastAgentKeyDecoder()
     private var chunks: [UInt8] = []
     private var active = false
     private var lastMask: UInt8 = 0
@@ -32,10 +33,17 @@ public struct BluetoothAgentKeyChordDecoder: Sendable {
     public init() {}
 
     /// `consumed` keeps chord bytes out of the legacy framed-symbol decoder.
-    public mutating func ingest(report: [UInt8], at now: Double) -> (consumed: Bool, event: BluetoothAgentKeyEventV3?) {
+    public mutating func ingest(report: [UInt8], at now: Double, supportsFast: Bool = false) -> (consumed: Bool, event: BluetoothAgentKeyEventV3?) {
         if now >= deadline { active = false; chunks.removeAll(keepingCapacity: true) }
         let keys = report.count == 9 ? Array(report.dropFirst(3)) :
             (report.count == 8 ? Array(report.dropFirst(2)) : report)
+        if supportsFast {
+            let result = fast.ingest(keys: keys, at: now)
+            if result.consumed {
+                active = false; chunks.removeAll(); lastMask = 0
+                return result
+            }
+        }
         let nonzero = keys.filter { $0 != 0 }
         if nonzero.isEmpty { lastMask = 0; return (false, nil) }
         guard nonzero.allSatisfy({ (0x9D...0xA4).contains($0) }),

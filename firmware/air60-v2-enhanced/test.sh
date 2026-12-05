@@ -87,3 +87,5 @@ for diagnostics in 0 1; do
     -o "$BUILD_DIR/test_wire_v3"
   "$BUILD_DIR/test_wire_v3"
 done
+
+python3 "$ROOT_DIR/tests/test_ble_input.py" "$BUILD_DIR"

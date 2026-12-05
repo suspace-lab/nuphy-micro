@@ -78,9 +78,10 @@ static uint8_t pending_ble_usage_queue[NUPHYBAR_BLE_USAGE_QUEUE_SIZE];
 static uint8_t pending_ble_usage_count;
 static uint8_t pending_ble_usage_index;
 static bool pending_ble_usage_gap;
-static uint8_t chord_masks[13];
+static uint32_t chord_masks[13];
+static uint8_t chord_count;
 static uint8_t chord_index;
-static uint8_t chord_held;
+static uint32_t chord_held;
 static bool chord_active;
 static uint32_t chord_deadline;
 static uint16_t chord_sequence;
@@ -327,6 +328,13 @@ static bool handle_usb_diagnostic(uint8_t *data, uint8_t length) {
     uint8_t nonce = data[5];
     uint32_t now = timer_read32();
     memset(&data[3], 0, 28);
+    if (kind == 7u && option < 10u) {
+        agent_wire_v3_proof(&nuphybar_v3_state, 0, option, now, &data[3]);
+        data[16 + 3] = 5; /* USB lease duration */
+        data[19 + 3] = nuphybar_crc8(&data[3], 19);
+        data[31] = nuphybar_crc8(data, 31);
+        return true;
+    }
     if (kind == 0u) {
         agent_light_transport.diagnostic_mode = true;
         agent_light_transport.diagnostic_capture_id = nonce;
@@ -435,10 +443,9 @@ static void clear_diagnostic_receipt_state(void) {
     diagnostic_frame_receipt_digest = 0;
 }
 
-/* If a session boundary interrupts a receipt frame, put its value back into
- * the bounded pending queue. Ordinary usage never calls this path now, but
- * reconnect/mode-switch cancellation still must not manufacture a false
- * "sent" receipt. A newer pending value supersedes an interrupted older one. */
+/* If physical input or a session boundary interrupts a receipt frame, put
+ * its value back into the bounded pending queue. Cancellation must not
+ * manufacture a false "sent" receipt. A newer pending value supersedes an interrupted older one. */
 static void restore_diagnostic_receipt_frame(void) {
     if (diagnostic_queue_kind != DIAGNOSTIC_QUEUE_RECEIPT ||
         diagnostic_frame_receipt_sequence == 0u)
@@ -460,6 +467,23 @@ static void restore_diagnostic_receipt_frame(void) {
 }
 #endif
 
+static bool ordinary_key_is_down(void) {
+    if (get_mods() || get_weak_mods()) return true;
+#ifdef NKRO_ENABLE
+    if (keyboard_protocol && keymap_config.nkro) {
+        for (uint16_t key = 1; key < sizeof(nkro_report->bits) * 8u; key++)
+            if ((key < 0x87u || key > 0xA4u) &&
+                (nkro_report->bits[key / 8u] & (1u << (key % 8u)))) return true;
+        return false;
+    }
+#endif
+    for (uint8_t index = 0; index < 6u; index++) {
+        uint8_t key = keyboard_report->keys[index];
+        if (key && (key < 0x87u || key > 0xA4u)) return true;
+    }
+    return false;
+}
+
 static void release_ble_usage(void) {
     if (!pending_ble_usage) return;
     del_key(pending_ble_usage);
@@ -469,8 +493,8 @@ static void release_ble_usage(void) {
 
 static void cancel_ble_chord(void) {
     if (chord_held) {
-        for (uint8_t bit = 0; bit < 8; bit++)
-            if (chord_held & (1u << bit)) del_key(0x9Du + bit);
+        for (uint8_t bit = 0; bit < 30; bit++)
+            if (chord_held & ((uint32_t)1u << bit)) del_key(0x87u + bit);
         send_keyboard_report();
     }
     chord_held = 0;
@@ -501,6 +525,24 @@ static void cancel_ble_usage_queue(void) {
     pending_ble_usage_count = 0;
     pending_ble_usage_index = 0;
     pending_ble_usage_gap = false;
+}
+
+/* Pause at a frame boundary, not between symbols: the host parser may time
+ * out during a long hold. Preserve authoritative proof intent and restart
+ * the complete frame after ordinary input ends. Never store ordinary keys. */
+static void suspend_ble_usage_for_input(void) {
+    bool deferred = deferred_ble_usage_pending;
+    uint8_t usage = deferred_ble_usage;
+#if NUPHYBAR_DIAGNOSTICS_ENABLE
+    if (pending_ble_usage_count && diagnostic_queue_kind == DIAGNOSTIC_QUEUE_NONE)
+        diagnostic_active_ack_pending = true;
+#else
+    if (pending_ble_usage_count && !control_frame_active)
+        control_active_ack_pending = true;
+#endif
+    cancel_ble_usage_queue();
+    deferred_ble_usage_pending = deferred;
+    deferred_ble_usage = usage;
 }
 
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
@@ -535,6 +577,11 @@ static void begin_ble_usage(uint8_t usage) {
 }
 
 static void queue_ble_usage(uint8_t usage) {
+    if (ordinary_key_is_down()) {
+        deferred_ble_usage_pending = true;
+        deferred_ble_usage = usage;
+        return;
+    }
     if (chord_active) return;
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
     if (diagnostic_queue_kind != DIAGNOSTIC_QUEUE_NONE ||
@@ -554,16 +601,6 @@ static void queue_ble_usage(uint8_t usage) {
         return;
     }
 #endif
-    cancel_ble_usage_queue();
-    begin_ble_usage(usage);
-}
-
-/* REGRESSION GUARD: Agent Key is interactive input, not telemetry. It must preempt a HELLO,
- * receipt, or proof frame instead of waiting hundreds of milliseconds behind
- * it. cancel_ble_usage_queue() restores an interrupted receipt/HELLO to its
- * pending slot, so the control plane resumes after this released key usage
- * without losing commit evidence. */
-static void queue_ble_agent_key(uint8_t usage) {
     cancel_ble_usage_queue();
     begin_ble_usage(usage);
 }
@@ -593,11 +630,7 @@ static bool queue_ble_control_symbols(
 static void note_control_commit_receipt(void) {
     uint8_t kind = (uint8_t)agent_light_transport.last_commit_kind;
     if (kind == AGENT_COMMIT_V3_STATE && agent_light_transport.v3.state.mode != NUPHYBAR_ACTIVE) return;
-    if (!agent_light_transport.v2_supported ||
-        (kind != AGENT_COMMIT_V2_CONFIGURATION &&
-        kind != AGENT_COMMIT_V2_SNAPSHOT && kind != AGENT_COMMIT_V3_STATE)
-    )
-        return;
+    if (kind != AGENT_COMMIT_V3_STATE) return;
 
     uint32_t sequence = agent_light_transport.commit_sequence;
     if (sequence == 0u || sequence == last_control_receipt_sequence ||
@@ -606,9 +639,7 @@ static void note_control_commit_receipt(void) {
          sequence == control_queued_receipt_sequence))
         return;
 
-    uint16_t digest = kind == AGENT_COMMIT_V3_STATE ? agent_light_transport.v3.digest : kind == AGENT_COMMIT_V2_CONFIGURATION
-        ? agent_light_v2_configuration_digest(&agent_light_transport.v2_state)
-        : agent_light_v2_state_digest(&agent_light_transport.v2_state);
+    uint16_t digest = agent_light_transport.v3.digest;
     if (!control_receipt_pending) {
         control_receipt_pending = true;
         control_receipt_sequence = sequence;
@@ -634,10 +665,7 @@ static void note_control_commit_receipt(void) {
 static void note_diagnostic_commit_receipt(void) {
     uint8_t kind = (uint8_t)agent_light_transport.last_commit_kind;
     if (kind == AGENT_COMMIT_V3_STATE && agent_light_transport.v3.state.mode != NUPHYBAR_ACTIVE) return;
-    if (!agent_light_transport.v2_supported ||
-        (kind != AGENT_COMMIT_V2_CONFIGURATION &&
-         kind != AGENT_COMMIT_V2_SNAPSHOT && kind != AGENT_COMMIT_V3_STATE))
-        return;
+    if (kind != AGENT_COMMIT_V3_STATE) return;
 
     uint32_t sequence = agent_light_transport.commit_sequence;
     if (sequence == 0u || sequence == last_diagnostic_receipt_sequence ||
@@ -648,9 +676,7 @@ static void note_diagnostic_commit_receipt(void) {
          sequence == diagnostic_queued_receipt_sequence))
         return;
 
-    uint16_t digest = kind == AGENT_COMMIT_V3_STATE ? agent_light_transport.v3.digest : kind == AGENT_COMMIT_V2_CONFIGURATION
-        ? agent_light_v2_configuration_digest(&agent_light_transport.v2_state)
-        : agent_light_v2_state_digest(&agent_light_transport.v2_state);
+    uint16_t digest = agent_light_transport.v3.digest;
     if (!diagnostic_receipt_pending) {
         diagnostic_receipt_pending = true;
         diagnostic_receipt_sequence = sequence;
@@ -693,7 +719,8 @@ static bool queue_ble_diagnostic_symbols(
 
 static void queue_ble_active_ack_with_battery(bool queue_hello) {
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
-    if (diagnostic_queue_kind != DIAGNOSTIC_QUEUE_NONE ||
+    if (ordinary_key_is_down() || chord_active ||
+        diagnostic_queue_kind != DIAGNOSTIC_QUEUE_NONE ||
         diagnostic_receipt_pending) {
         /* Snapshot commits and periodic recovery can arrive while a long
          * State/Counters frame is being emitted. ACK is important but may be
@@ -706,7 +733,8 @@ static void queue_ble_active_ack_with_battery(bool queue_hello) {
     diagnostic_active_ack_pending = false;
     diagnostic_active_ack_queue_hello = false;
 #else
-    if (control_frame_active || control_receipt_pending) {
+    if (ordinary_key_is_down() || chord_active ||
+        control_frame_active || control_receipt_pending) {
         /* Do not tear an in-flight production HELLO/receipt into an
          * undecodable prefix. The active ACK is retried immediately after the
          * control frame drains. */
@@ -751,7 +779,7 @@ static void queue_ble_active_ack_with_battery(bool queue_hello) {
 
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
 static void service_agent_diagnostics(uint32_t now) {
-    if (chord_active) return;
+    if (ordinary_key_is_down() || chord_active) return;
     if (agent_light_transport.diagnostic_abort_requested) {
         /* END is acknowledged only after the previous diagnostic queue has
          * actually been preempted. Echoing its nonce in HELLO gives the host a
@@ -811,6 +839,17 @@ static void service_agent_diagnostics(uint32_t now) {
         return;
     }
 
+    if (agent_light_transport.v3.query_pending) {
+        uint8_t payload[28];
+        agent_wire_v3_proof(&agent_light_transport.v3.state, agent_light_transport.v3.revision,
+            agent_light_transport.v3.query_key, now, payload);
+        count = agent_diagnostic_encode_frame((agent_diagnostic_frame_type_t)8,
+            agent_light_transport.v3.query_nonce, payload, sizeof(payload), symbols, sizeof(symbols));
+        if (count && queue_ble_diagnostic_symbols(symbols, count, DIAGNOSTIC_QUEUE_PROOF))
+            agent_light_transport.v3.query_pending = false;
+        return;
+    }
+
     if (diagnostic_active_ack_pending) {
         bool queue_hello = diagnostic_active_ack_queue_hello;
         queue_ble_active_ack_with_battery(queue_hello);
@@ -864,21 +903,28 @@ static void service_agent_diagnostics(uint32_t now) {
 #endif
 
 static void service_ble_usage(void) {
+    if (ordinary_key_is_down()) {
+        suspend_ble_usage_for_input();
+        return;
+    }
     uint32_t now = timer_read32();
     if (chord_active && (dev_info.link_mode == LINK_USB || dev_info.rf_state != RF_CONNECT))
         cancel_ble_chord();
     if (chord_active) {
         if ((int32_t)(now - chord_deadline) < 0) return;
         if (chord_held) {
-            for (uint8_t bit = 0; bit < 8; bit++)
-                if (chord_held & (1u << bit)) del_key(0x9Du + bit);
+            for (uint8_t bit = 0; bit < 30; bit++)
+                if (chord_held & ((uint32_t)1u << bit)) del_key(0x87u + bit);
             send_keyboard_report();
             chord_held = 0;
             chord_deadline = now + 15u;
-        } else if (chord_index < 13u) {
+        } else if (chord_index < chord_count) {
+            // Preparatory reports are inert until the final CRC-bearing report.
+            // Never commit a fast event before the physical long-press threshold.
+            if (chord_count == 6 && chord_index == 5 && slot_hold_mode != SLOT_HOLD_SELECTED) return;
             chord_held = chord_masks[chord_index++];
-            for (uint8_t bit = 0; bit < 8; bit++)
-                if (chord_held & (1u << bit)) add_key(0x9Du + bit);
+            for (uint8_t bit = 0; bit < 30; bit++)
+                if (chord_held & ((uint32_t)1u << bit)) add_key(0x87u + bit);
             send_keyboard_report();
             chord_deadline = now + 40u;
         } else chord_active = false;
@@ -939,6 +985,11 @@ static void service_ble_usage(void) {
                 begin_ble_usage(usage);
             }
         }
+    } else if (!pending_ble_usage && !pending_ble_usage_count &&
+               !pending_ble_usage_gap && deferred_ble_usage_pending) {
+        uint8_t usage = deferred_ble_usage;
+        deferred_ble_usage_pending = false;
+        queue_ble_usage(usage);
     } else if (!pending_ble_usage && pending_ble_usage_gap &&
                (int32_t)(now - pending_ble_usage_deadline) >= 0) {
         pending_ble_usage_gap = false;
@@ -957,7 +1008,7 @@ static void service_ble_usage(void) {
 
 #if !NUPHYBAR_DIAGNOSTICS_ENABLE
 static void service_ble_control(void) {
-    if (chord_active) return;
+    if (ordinary_key_is_down() || chord_active) return;
     if (pending_ble_usage || pending_ble_usage_count || pending_ble_usage_gap ||
         control_frame_active)
         return;
@@ -995,9 +1046,7 @@ static void ensure_initialized(void) {
 #if !NUPHYBAR_DIAGNOSTICS_ENABLE
     reset_ble_control_session();
 #endif
-    /* Capability discovery must not depend on the first compact snapshot.
-     * The new App can switch to v2 as soon as the BLE session is ready, while
-     * an older App simply ignores this optional HELLO byte. */
+    /* Advertise V3 independently of state, including an empty task row. */
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
     diagnostic_hello_pending = true;
 #endif
@@ -1061,27 +1110,32 @@ static void send_agent_key(uint8_t slot) {
     if (dev_info.link_mode != LINK_USB) {
         if (agent_light_transport.v3.state.mode == NUPHYBAR_ACTIVE) {
             cancel_ble_usage_queue();
-            for (uint8_t index = 0; index < 6u; index++)
-                if (keyboard_report->keys[index]) return;
-            agent_wire_v3_event(slot, agent_light_transport.v3.state.generation,
-                                ++chord_sequence, agent_light_transport.firmware_boot_id, chord_masks);
+            if (ordinary_key_is_down()) return;
+            if (agent_light_transport.v3.responsive) {
+                agent_wire_v3_fast_event(slot, agent_light_transport.v3.state.generation,
+                    ++chord_sequence, agent_light_transport.firmware_boot_id, chord_masks);
+                chord_count = 6;
+            } else {
+                uint8_t legacy_masks[13];
+                agent_wire_v3_event(slot, agent_light_transport.v3.state.generation,
+                    ++chord_sequence, agent_light_transport.firmware_boot_id, legacy_masks);
+                for (uint8_t i = 0; i < 13; i++) chord_masks[i] = (uint32_t)legacy_masks[i] << 22;
+                chord_count = 13;
+            }
             chord_index = 0;
             chord_active = true;
             chord_deadline = timer_read32();
             return;
         }
-        if (slot >= NUPHYBAR_SLOT_COUNT) return;
-        queue_ble_agent_key((uint8_t)(NUPHYBAR_BLE_AGENT_USAGE_BASE + slot));
         return;
     }
     uint8_t report[NUPHYBAR_RAW_REPORT_SIZE] = {0};
     report[0] = NUPHYBAR_EVENT_MAGIC;
-    bool v3_active = nuphybar_v3_state.mode == NUPHYBAR_ACTIVE;
-    report[1] = v3_active ? NUPHYBAR_V3_VERSION : NUPHYBAR_VERSION;
+    if (nuphybar_v3_state.mode != NUPHYBAR_ACTIVE) return;
+    report[1] = NUPHYBAR_V3_VERSION;
     report[2] = NUPHYBAR_EVENT_AGENT_KEY;
     report[3] = slot;
-    uint32_t generation = v3_active
-        ? nuphybar_v3_state.generation : nuphybar_state.generation;
+    uint32_t generation = nuphybar_v3_state.generation;
     report[4] = (uint8_t)generation;
     report[5] = (uint8_t)(generation >> 8);
     report[6] = (uint8_t)(generation >> 16);
@@ -1092,55 +1146,15 @@ static void send_agent_key(uint8_t slot) {
 }
 
 static bool slot_is_controlled(uint8_t slot) {
-    if (dev_info.link_mode != LINK_USB) {
-        nuphybar_v3_tick(&agent_light_transport.v3.state, timer_read32());
-        if (agent_light_transport.v3.claimed && agent_light_transport.v3.state.has_generation)
-            return nuphybar_v3_key_actionable(&agent_light_transport.v3.state, slot);
-        /* V2 is the production authority even in diagnostics-off builds. Do
-         * not gate this branch on the diagnostics capability bit: the minimal
-         * always-compiled control plane still provides HELLO and commit
-         * receipts. Unassigned is intentionally not controlled; the App must
-         * filter Codex Micro's transient all-empty remapping window before it
-         * reaches this committed state. */
-        if (agent_light_v2_authoritative(&agent_light_transport))
-            return agent_light_v2_slot_controlled(&agent_light_transport, slot);
-        /* Keep the legacy Agent Wire fallback usable for an older App, and
-         * while a diagnostic capture explicitly owns the channel. Once a
-         * compact snapshot has claimed BLE, follow that committed six-state
-         * value instead; this keeps idle and unassigned distinct and makes a
-         * reordered Complete slot select the same physical key as its LED. */
-        if (!agent_light_transport.v2_supported &&
-            agent_light_transport.state.synced &&
-            (agent_light_transport.diagnostic_mode ||
-             !nuphybar_ble_receiver.compact_authoritative)) {
-            return (agent_light_transport.state.features & AGENT_LIGHT_FEATURE_SLOT_LIGHTS) &&
-                slot < agent_light_transport.state.active_key_count;
-        }
-        return nuphybar_state.mode == NUPHYBAR_ACTIVE &&
-            (nuphybar_state.features & NUPHYBAR_FEATURE_SLOT_LIGHTS) &&
-            slot < NUPHYBAR_SLOT_COUNT &&
-            slot < nuphybar_state.active_key_count &&
-            nuphybar_state.slots[slot] != NUPHYBAR_UNASSIGNED;
-    }
-    if (nuphybar_v3_state.mode == NUPHYBAR_ACTIVE)
-        return nuphybar_v3_key_actionable(&nuphybar_v3_state, slot);
-    return nuphybar_state.mode == NUPHYBAR_ACTIVE &&
-        (nuphybar_state.features & NUPHYBAR_FEATURE_SLOT_LIGHTS) &&
-        slot < nuphybar_state.active_key_count &&
-        slot < NUPHYBAR_SLOT_COUNT &&
-        nuphybar_state.slots[slot] != NUPHYBAR_UNASSIGNED;
-}
-
-static bool ordinary_key_is_down(void) {
-    for (uint8_t index = 0; index < 6u; index++) {
-        uint8_t key = keyboard_report->keys[index];
-        if (key && (key < 0x87u || key > 0xA4u)) return true;
-    }
-    return false;
+    nuphybar_v3_state_t *state = dev_info.link_mode == LINK_USB
+        ? &nuphybar_v3_state : &agent_light_transport.v3.state;
+    nuphybar_v3_tick(state, timer_read32());
+    return nuphybar_v3_key_actionable(state, slot);
 }
 
 static void fail_open_slot_hold(void) {
     if (slot_hold_mode == SLOT_HOLD_PENDING) {
+        cancel_ble_chord();
         register_code16(held_slot_keycode);
         slot_hold_mode = SLOT_HOLD_PASSTHROUGH;
     }
@@ -1155,8 +1169,13 @@ static void service_slot_hold(void) {
         fail_open_slot_hold();
         return;
     }
-    if ((int32_t)(timer_read32() - held_slot_deadline) < 0) return;
-    send_agent_key(held_slot);
+    if ((int32_t)(now - held_slot_deadline) < 0) {
+        if (dev_info.link_mode != LINK_USB && agent_light_transport.v3.responsive &&
+            !chord_active && (int32_t)(now - (held_slot_deadline - 275u)) >= 0)
+            send_agent_key(held_slot);
+        return;
+    }
+    if (!chord_active) send_agent_key(held_slot);
     slot_hold_mode = SLOT_HOLD_SELECTED;
 }
 
@@ -1171,8 +1190,8 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
         memset(&data[3], 0, length - 3);
         data[3] = 'N';
         data[4] = 'B';
-        data[5] = NUPHYBAR_VERSION;
-        data[6] = NUPHYBAR_PACKET_SIZE;
+        data[5] = NUPHYBAR_V3_VERSION;
+        data[6] = NUPHYBAR_V3_PACKET_SIZE;
         data[7] = 1; /* Air60 V2 ANSI USB Raw HID */
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
         data[8] = AGENT_DIAGNOSTIC_SCHEMA;
@@ -1182,12 +1201,14 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
         data[15] = 0x44; /* diagnostic metadata present */
         data[16] = agent_diagnostic_boot_summary(diagnostic_boot_record);
 #endif
-        /* Optional extension: the legacy v2 prefix above remains unchanged,
-         * so older Apps keep working while newer Apps can opt into v3. */
+        /* Mandatory V3 capability descriptor. */
         data[17] = 0x33;
         data[18] = NUPHYBAR_V3_VERSION;
         data[19] = NUPHYBAR_V3_PACKET_SIZE;
         data[20] = NUPHYBAR_V3_KEY_COUNT;
+#if NUPHYBAR_DIAGNOSTICS_ENABLE
+        data[21] = 1; /* read-only physical State/Render proof */
+#endif
         return;
     }
 
@@ -1231,38 +1252,14 @@ void via_custom_value_command_kb(uint8_t *data, uint8_t length) {
         return;
     }
 
-    uint8_t acknowledgment[NUPHYBAR_PACKET_SIZE];
-    uint8_t old_trigger = nuphybar_state.trigger_position;
-    agent_light_transport.observed_raw_changes++;
-    nuphybar_receive_result_t result = nuphybar_receive(
-        &nuphybar_state, &data[3], timer_read32(), acknowledgment);
-    if (result == NUPHYBAR_PACKET_INVALID) {
-        agent_light_transport.rejected_packets++;
-        fail_open_slot_hold();
-        data[0] = id_unhandled;
-        return;
-    }
-    if (old_trigger != nuphybar_state.trigger_position ||
-        nuphybar_state.mode != NUPHYBAR_ACTIVE) fail_open_slot_hold();
-    if (result == NUPHYBAR_PACKET_ACCEPTED) {
-        if (nuphybar_v3_state.mode == NUPHYBAR_ACTIVE) fail_open_slot_hold();
-        nuphybar_v3_fail_open(&nuphybar_v3_state);
-        agent_light_transport.accepted_packets++;
-        agent_light_transport.committed_snapshots++;
-        agent_light_transport.commit_sequence++;
-        agent_light_transport.last_commit_kind = AGENT_COMMIT_SNAPSHOT;
-        agent_light_transport.last_commit_tick = timer_read32();
-        memcpy(&data[3], acknowledgment, sizeof(acknowledgment));
-        data[19] = dev_info.rf_baterry <= 100 ? dev_info.rf_baterry : 100;
-        data[20] = (dev_info.rf_charge & 0x01u) ? 1 : 0;
-        data[21] = 0x42; /* battery telemetry present */
-    }
+    data[0] = id_unhandled;
 }
 
 bool pre_process_record_user(uint16_t keycode, keyrecord_t *record) {
     ensure_initialized();
-    // Never consume boot-report slots or delay ordinary input during a chord.
-    if (record->event.pressed && chord_active) cancel_ble_chord();
+    // Remove synthetic keys before QMK sends the new physical key-down.
+    // Further telemetry is deferred while that ordinary key remains held.
+    if (record->event.pressed) suspend_ble_usage_for_input();
     int8_t slot = physical_slot(keycode, record);
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
     if (slot >= 0 && record->event.pressed && dev_info.link_mode != LINK_USB)
@@ -1270,7 +1267,10 @@ bool pre_process_record_user(uint16_t keycode, keyrecord_t *record) {
 #endif
     if (slot >= 0 && !record->event.pressed &&
         slot_hold_mode != SLOT_HOLD_IDLE && held_slot == (uint8_t)slot) {
-        if (slot_hold_mode == SLOT_HOLD_PENDING) tap_code16(held_slot_keycode);
+        if (slot_hold_mode == SLOT_HOLD_PENDING) {
+            cancel_ble_chord();
+            tap_code16(held_slot_keycode);
+        }
         else if (slot_hold_mode == SLOT_HOLD_PASSTHROUGH)
             unregister_code16(held_slot_keycode);
         slot_hold_mode = SLOT_HOLD_IDLE;
@@ -1315,8 +1315,6 @@ bool rgb_matrix_indicators_user(void) {
 
 void housekeeping_task_user(void) {
     ensure_initialized();
-    service_ble_usage();
-    service_slot_hold();
     uint32_t now = timer_read32();
     bool link_is_usb = dev_info.link_mode == LINK_USB;
     if (!has_previous_link_mode) {
@@ -1366,20 +1364,24 @@ void housekeeping_task_user(void) {
             reset_ble_control_session();
 #endif
         } else {
-            uint32_t old_snapshot_count = agent_light_transport.committed_snapshots;
-#if NUPHYBAR_DIAGNOSTICS_ENABLE
-            uint32_t old_accepted_packets = agent_light_transport.accepted_packets;
-#endif
-            bool was_v2_authoritative =
-                agent_light_v2_authoritative(&agent_light_transport);
-            bool was_v2_supported = agent_light_transport.v2_supported;
             bool was_v3_active = ble_v3_was_active;
-            uint32_t old_generation = nuphybar_state.generation;
-            bool old_has_generation = nuphybar_state.has_generation;
             extern uint8_t nuphybar_rf_led_raw(void);
             agent_light_feed_raw_byte(
                 &agent_light_transport, nuphybar_rf_led_raw(), now);
-            bool agent_released = agent_light_tick(&agent_light_transport, now);
+            agent_light_tick(&agent_light_transport, now);
+            /* Discovery must answer even with no tasks and after a lost first
+             * HELLO. v2 snapshots increment v2_committed_snapshots, not the
+             * legacy committed_snapshots used by the battery ACK path. */
+            if (agent_light_transport.hello_response_pending) {
+                agent_light_transport.hello_response_pending = false;
+#if NUPHYBAR_DIAGNOSTICS_ENABLE
+                diagnostic_hello_pending = true;
+                diagnostic_hello_nonce = 0;
+#else
+                control_hello_pending = true;
+#endif
+            }
+
             ble_v3_was_active = agent_light_transport.v3.state.mode == NUPHYBAR_ACTIVE;
             if (was_v3_active && agent_light_transport.v3.state.mode != NUPHYBAR_ACTIVE) {
                 cancel_ble_usage_queue();
@@ -1409,117 +1411,11 @@ void housekeeping_task_user(void) {
              * earlier configuration receipt before it is emitted. */
             note_control_commit_receipt();
 #endif
-            /* The two protocols share the Num/Scroll LED register. Keep the
-             * compact decoder running as a shadow parser even while v2 owns
-             * rendering. A new App process cannot know that the previous v2
-             * RELEASE was lost, so its first CRC-protected compact snapshot
-             * must be able to reclaim ownership and elicit a fresh HELLO.
-             * Partial/corrupt compact traffic never changes nuphybar_state. */
-            bool v2_authoritative = agent_light_v2_authoritative(&agent_light_transport);
-            if (was_v2_authoritative != v2_authoritative ||
-                was_v2_supported != agent_light_transport.v2_supported) {
-                /* Drop any compact marker/frame prefix from the previous
-                 * owner. A v2 release or lease expiry can happen between two
-                 * compact symbols; carrying that prefix into fallback could
-                 * make an unrelated later frame look valid. */
-                nuphybar_ble_init(&nuphybar_ble_receiver);
-            }
-            if (((was_v2_authoritative && !v2_authoritative) ||
-                (was_v2_supported && !agent_light_transport.v2_supported)) &&
-                agent_light_transport.v3.state.mode != NUPHYBAR_ACTIVE) {
-                /* This covers both an explicit v2 RELEASE and the v2 state
-                 * lease expiring while capability remains negotiated. A
-                 * release can also arrive before the first v2 snapshot, so
-                 * track the negotiated capability transition separately from
-                 * authority; otherwise an old compact snapshot could remain
-                 * visible through that pre-authority window. */
-                nuphybar_fail_open(&nuphybar_state);
-                nuphybar_ble_receiver.compact_authoritative = false;
-                fail_open_slot_hold();
-#if NUPHYBAR_DIAGNOSTICS_ENABLE
-                /* A RELEASE or v2 lease expiry invalidates all proofs from
-                 * that state epoch. Stop an in-flight receipt before clearing
-                 * its capture so completion cannot report a false ACK. */
-                cancel_ble_usage_queue();
-                clear_diagnostic_receipt_state();
-#endif
-            }
-            if (!agent_light_transport.v3.claimed) {
-                nuphybar_ble_observe(
-                    &nuphybar_ble_receiver, &nuphybar_state, dev_info.rf_led, now);
-                nuphybar_ble_tick(&nuphybar_ble_receiver, &nuphybar_state, now);
-            }
-            bool compact_committed = nuphybar_state.has_generation &&
-                (!old_has_generation || old_generation != nuphybar_state.generation);
-            bool compact_claimed = compact_committed &&
-                nuphybar_state.mode == NUPHYBAR_ACTIVE &&
-                nuphybar_ble_receiver.compact_authoritative;
-            if (agent_light_transport.v2_supported && compact_claimed) {
-                /* This is the only compact-to-v2 ownership transition: a
-                 * complete versioned frame with a valid CRC. Drop every proof
-                 * from the abandoned v2 epoch before ACK/HELLO is queued. */
-                agent_light_release(&agent_light_transport);
-                agent_released = true;
-                v2_authoritative = false;
-                fail_open_slot_hold();
-                cancel_ble_usage_queue();
-#if NUPHYBAR_DIAGNOSTICS_ENABLE
-                clear_diagnostic_receipt_state();
-#else
-                reset_ble_control_session();
-#endif
-            } else if (agent_light_transport.v2_supported) {
-                /* v2 remains the renderer until a complete compact snapshot
-                 * claims the next host epoch. Preserve the shadow decoder's
-                 * partial frame instead of clearing it on every poll. */
-                nuphybar_ble_receiver.compact_authoritative = false;
-                if (!was_v2_supported)
-                    nuphybar_fail_open(&nuphybar_state);
-            } else if (!v2_authoritative && agent_released && !compact_claimed) {
-                /* RELEASE and lease expiry fail open. A compact claim already
-                 * installed its replacement state and must not be erased. */
-                nuphybar_fail_open(&nuphybar_state);
-                nuphybar_ble_receiver.compact_authoritative = false;
-                fail_open_slot_hold();
-            }
-            /* ACK every atomic snapshot, including after an App restart while
-             * the keyboard is still synced to the previous process. */
-            if (agent_light_transport.committed_snapshots != old_snapshot_count)
-                queue_ble_active_ack_with_battery(true);
-#if NUPHYBAR_DIAGNOSTICS_ENABLE
-            else if (!agent_light_transport.v2_supported &&
-                     agent_light_transport.accepted_packets != old_accepted_packets &&
-                     diagnostic_queue_kind == DIAGNOSTIC_QUEUE_NONE)
-                /* Do not cancel a framed diagnostic response merely to emit
-                 * this optional legacy aggregate code. Finishing the frame
-                 * atomically preserves sync for the following proof. */
-                queue_ble_usage((uint8_t)(NUPHYBAR_BLE_AGENT_DIAGNOSTIC_BASE +
-                    agent_light_diagnostic_code(&agent_light_transport)));
-#endif
-            /* The legacy BLE lighting state is intentionally inactive while
-             * Agent Wire owns the LEDs. Failing open from that legacy state
-             * therefore releases every pending number-key hold on the next
-             * housekeeping pass. Only the currently committed Agent Wire
-             * takeover is authoritative for semantic Bluetooth key holds. */
+            if (chord_active && !slot_is_controlled(held_slot)) cancel_ble_chord();
             if (slot_hold_mode == SLOT_HOLD_PENDING &&
                 !slot_is_controlled(held_slot))
                 fail_open_slot_hold();
-            if (compact_committed) {
-                if (nuphybar_state.mode == NUPHYBAR_ACTIVE)
-                    /* A compact snapshot can be the first message from a new
-                     * App process while the BLE link itself never dropped.
-                     * Re-advertise v2 after its ACK so capability discovery
-                     * cannot deadlock on a HELLO delivered to the old host.
-                     * Once v2 is negotiated compact commits stop, bounding
-                     * this bootstrap traffic naturally. */
-                    queue_ble_active_ack_with_battery(true);
-                else
-                    queue_ble_usage(NUPHYBAR_BLE_DISABLE_ACK_USAGE);
-            }
-            if (nuphybar_state.mode == NUPHYBAR_ACTIVE &&
-                pending_ble_usage == 0 && pending_ble_usage_count == 0 &&
-                timer_elapsed32(last_battery_telemetry) >= 15000u)
-                queue_ble_active_ack_with_battery(false);
+
         }
     } else {
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
@@ -1529,6 +1425,9 @@ void housekeeping_task_user(void) {
         if (nuphybar_v3_tick(&nuphybar_v3_state, now)) fail_open_slot_hold();
         nuphybar_ble_receiver.compact_authoritative = false;
     }
+    // Process lease, identity and mapping changes before committing any input.
+    service_slot_hold();
+    service_ble_usage();
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
     if (dev_info.link_mode != LINK_USB && dev_info.rf_state == RF_CONNECT)
         service_agent_diagnostics(timer_read32());
@@ -1619,101 +1518,5 @@ static void render_enhancement(void) {
             }
         }
         return;
-    }
-    if (dev_info.link_mode != LINK_USB &&
-        agent_light_v2_authoritative(&agent_light_transport)) {
-        nuphybar_rgb_t agent_color;
-        for (uint8_t slot = 0; slot < NUPHYBAR_SLOT_COUNT; slot++) {
-            uint8_t led = g_led_config.matrix_co[1][slot + 1];
-            if (led == NO_LED) continue;
-            if (agent_light_v2_key_color(
-                    &agent_light_transport, slot, now, &agent_color)) {
-                rgb_matrix_set_color(led, agent_color.red, agent_color.green, agent_color.blue);
-            } else if (agent_light_transport.v2_state.synced &&
-                       (agent_light_transport.v2_state.features & AGENT_LIGHT_FEATURE_SLOT_LIGHTS) &&
-                       (slot >= agent_light_transport.v2_state.active_key_count ||
-                        agent_light_transport.v2_state.slots[slot] == NUPHYBAR_UNASSIGNED)) {
-                /* Explicitly clear the physical slot when a task leaves the
-                 * Codex window or the controlled prefix shrinks. This is what
-                 * prevents a persistent Complete color from remaining at the
-                 * old position after a reorder/configuration change. */
-                rgb_matrix_set_color(led, 0, 0, 0);
-            }
-        }
-        for (uint8_t pixel = 0; pixel < 5; pixel++) {
-            if (agent_light_v2_status_color(
-                    &agent_light_transport, pixel, now, &agent_color)) {
-                uint8_t level = side_light <= 5 ? side_light_table[side_light] : 255;
-                nuphybar_apply_stock_side_brightness(&agent_color, level);
-                rgb_matrix_set_color(status_leds[pixel],
-                    agent_color.red, agent_color.green, agent_color.blue);
-            }
-        }
-        return;
-    }
-    if (agent_light_transport.state.synced &&
-        (dev_info.link_mode == LINK_USB ||
-         agent_light_transport.diagnostic_mode ||
-         (!agent_light_transport.v2_supported &&
-          !nuphybar_ble_receiver.compact_authoritative))) {
-        nuphybar_rgb_t agent_color;
-        for (uint8_t key = 0; key < agent_light_transport.state.active_key_count; key++) {
-            uint8_t led = g_led_config.matrix_co[1][key + 1];
-            if (led == NO_LED) continue;
-            if (nuphybar_state.mode == NUPHYBAR_ACTIVE &&
-                (nuphybar_state.features & NUPHYBAR_FEATURE_SLOT_LIGHTS) &&
-                (key >= nuphybar_state.active_key_count ||
-                 nuphybar_state.slots[key] == NUPHYBAR_UNASSIGNED)) {
-                /* Agent Wire's legacy off state cannot distinguish an
-                 * unassigned slot from an assigned idle slot. USB has the
-                 * authoritative six-state packet, so preserve Codex Micro's
-                 * black unassigned rendering here as BLE does below. The
-                 * prefix check also clears an old LED if configuration shrinks
-                 * before its next snapshot is rendered. */
-                rgb_matrix_set_color(led, 0, 0, 0);
-                continue;
-            }
-            if (agent_light_key_color(&agent_light_transport, key, now, &agent_color)) {
-                uint16_t brightness = (uint16_t)nuphybar_ble_receiver.brightness_level * 17u;
-                agent_color.red = (uint8_t)(((uint16_t)agent_color.red * brightness) / 255u);
-                agent_color.green = (uint8_t)(((uint16_t)agent_color.green * brightness) / 255u);
-                agent_color.blue = (uint8_t)(((uint16_t)agent_color.blue * brightness) / 255u);
-                rgb_matrix_set_color(led, agent_color.red, agent_color.green, agent_color.blue);
-            }
-        }
-        for (uint8_t pixel = 0; pixel < 5; pixel++) {
-            if (agent_light_status_color(
-                    &agent_light_transport, pixel, now, &agent_color)) {
-                uint8_t level = side_light <= 5 ? side_light_table[side_light] : 255;
-                nuphybar_apply_stock_side_brightness(&agent_color, level);
-                rgb_matrix_set_color(status_leds[pixel],
-                    agent_color.red, agent_color.green, agent_color.blue);
-            }
-        }
-        return;
-    }
-    if (nuphybar_state.mode != NUPHYBAR_ACTIVE) return;
-
-    nuphybar_rgb_t color;
-    for (uint8_t slot = 0; slot < NUPHYBAR_SLOT_COUNT; slot++) {
-        uint8_t led = g_led_config.matrix_co[1][slot + 1];
-        if (led == NO_LED) continue;
-        if (nuphybar_slot_color(&nuphybar_state, slot, now, &color)) {
-            rgb_matrix_set_color(led, color.red, color.green, color.blue);
-        } else if (nuphybar_state.mode == NUPHYBAR_ACTIVE &&
-                   (nuphybar_state.features & NUPHYBAR_FEATURE_SLOT_LIGHTS) &&
-                   nuphybar_state.slots[slot] == NUPHYBAR_UNASSIGNED) {
-            /* Unlike an idle controlled slot, No assigned chat is explicitly
-             * black in Codex Micro. Clear it here so a previous Complete
-             * color cannot survive when a task leaves the six-slot window. */
-            rgb_matrix_set_color(led, 0, 0, 0);
-        }
-    }
-    for (uint8_t pixel = 0; pixel < 5; pixel++) {
-        if (nuphybar_status_color(&nuphybar_state, pixel, now, &color)) {
-            uint8_t level = side_light <= 5 ? side_light_table[side_light] : 255;
-            nuphybar_apply_stock_side_brightness(&color, level);
-            rgb_matrix_set_color(status_leds[pixel], color.red, color.green, color.blue);
-        }
     }
 }

@@ -8,14 +8,6 @@ actor KeyboardController {
         transport.connectionStates
     }
 
-    func agentKeys() -> AsyncStream<Int> {
-        transport.agentKeys
-    }
-
-    func enhancedAcknowledgments() -> AsyncStream<Bool> {
-        transport.enhancedAcknowledgments
-    }
-
     func batteryStates() -> AsyncStream<NuPhyBatteryState> {
         transport.batteryStates
     }
@@ -46,6 +38,15 @@ actor KeyboardController {
 
     func send(_ command: AgentLightCommand) throws {
         try transport.send(command)
+    }
+
+    func sendAgentWireV3Update(_ packet: LightingPacketV3, previous: LightingPacketV3?,
+                              revision: UInt16, forceRefresh: Bool, txSequence: UInt32?) throws {
+        try transport.sendAgentWireV3Update(packet, previous: previous, revision: revision,
+                                           forceRefresh: forceRefresh, txSequence: txSequence)
+    }
+    func queryPhysicalV3(nonce: UInt8, key: UInt8) throws {
+        try transport.queryPhysicalV3(nonce: nonce, key: key)
     }
 
     func sendAgentWireV3(_ packet: LightingPacketV3, txSequence: UInt32? = nil) throws {
@@ -98,51 +99,8 @@ actor KeyboardController {
         try transport.sendAgentMetadata(metadata, txSequence: txSequence)
     }
 
-    func sendAgentWireV2Hello(txSequence: UInt32? = nil) throws {
-        try transport.sendAgentWireV2Hello(txSequence: txSequence)
-    }
-
-    func sendAgentWireV2Snapshot(
-        _ snapshot: CodexMicroSnapshot,
-        txSequence: UInt32? = nil
-    ) throws {
-        try transport.sendAgentWireV2Snapshot(snapshot, txSequence: txSequence)
-    }
-
-    func sendAgentWireV2RecoverySnapshot(
-        _ snapshot: CodexMicroSnapshot,
-        txSequence: UInt32? = nil
-    ) throws {
-        try transport.sendAgentWireV2RecoverySnapshot(snapshot, txSequence: txSequence)
-    }
-
-    func sendAgentWireV2Delta(
-        slot: Int,
-        state: CodexMicroSlotState,
-        txSequence: UInt32? = nil
-    ) throws {
-        try transport.sendAgentWireV2Delta(slot: slot, state: state, txSequence: txSequence)
-    }
-
-    func sendAgentWireV2Configuration(
-        activeKeyCount: Int,
-        features: LightingFeatureFlags,
-        brightnessLevel: UInt8,
-        txSequence: UInt32? = nil
-    ) throws {
-        try transport.sendAgentWireV2Configuration(
-            activeKeyCount: activeKeyCount,
-            features: features,
-            brightnessLevel: brightnessLevel,
-            txSequence: txSequence
-        )
-    }
-
-    func sendAgentWireV2Control(
-        _ control: AgentWireV2FrameKind,
-        txSequence: UInt32? = nil
-    ) throws {
-        try transport.sendAgentWireV2Control(control, txSequence: txSequence)
+    func sendAgentWireV3Hello(useOriginalOpcode: Bool = false, txSequence: UInt32? = nil) throws {
+        try transport.sendAgentWireV3Hello(useOriginalOpcode: useOriginalOpcode, txSequence: txSequence)
     }
 
     func sendAgentDiagnosticRequest(

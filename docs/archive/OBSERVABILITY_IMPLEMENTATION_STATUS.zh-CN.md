@@ -1,6 +1,10 @@
 # 可观测性实现与验收状态
 
-本文按 [`OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md`](OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md)
+> 历史记录：NuphyBar 2026-08 的实验与实机证据。文中“当前”、常量、路径和 UI 均指记录当时，
+> 不代表 NuphyMicro 当前工作树，也不能作为十键 v3 已实机验证的依据。
+> 当前入口见 [文档索引](../README.md)，验证范围见 [验证记录](../VERIFICATION.zh-CN.md)。
+
+本文按 [`OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md`](../OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md)
 逐项记录当前实现证据。状态区分“已由自动证据证明”“已由实机证据证明”
 “已实现但待实机证明”和“未完成”；构建通过不得替代实机结论。
 

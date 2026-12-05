@@ -51,29 +51,47 @@ public struct CanonicalAgentTask: Identifiable, Equatable, Sendable {
 /// task without exposing provider schemas or device transport details.
 public struct AgentStateAggregator: Sendable {
     public let policies: [AgentObservationSource: AgentSourcePolicy]
-    public private(set) var activeSources: [AgentProviderID: AgentObservationSource]
+    /// Actual winners, resolved independently per provider by `tasks(now:)`.
+    public private(set) var activeSources: [AgentProviderID: AgentObservationSource] = [:]
+    public private(set) var sourcePriorities: [AgentProviderID: [AgentObservationSource]]
+    public private(set) var latestObservationTimes: [AgentObservationSource: Date] = [:]
+    private var unavailableSources: Set<AgentObservationSource> = []
     private var observations: [String: [AgentObservationSource: UnifiedTaskObservation]] = [:]
-    private var acknowledgedAt: [String: Date] = [:]
+    private var completionStartedAt: [String: [AgentObservationSource: Date]] = [:]
+    private var acknowledgedCompletions: [String: Set<AgentObservationSource>] = [:]
+
+    public static let defaultSourcePriorities: [AgentProviderID: [AgentObservationSource]] = [
+        .codex: [.codexMicro, .nativeHooks, .ccamCodex, .codeIsland],
+        .claudeCode: [.nativeHooks, .ccamClaudeCode, .codeIsland],
+    ]
 
     public init(
         policies: [AgentObservationSource: AgentSourcePolicy] = AgentSourcePolicy.defaults,
-        activeSources: [AgentProviderID: AgentObservationSource] = [
-            .codex: .codexMicro,
-            .claudeCode: .nativeHooks,
-        ]
+        activeSources: [AgentProviderID: AgentObservationSource]? = nil,
+        sourcePriorities: [AgentProviderID: [AgentObservationSource]]? = nil
     ) {
         self.policies = policies
-        self.activeSources = activeSources
+        // Explicit single-source clients remain supported. The application
+        // supplies the complete ordered source list for every provider.
+        self.sourcePriorities = sourcePriorities
+            ?? activeSources?.mapValues { [$0] }
+            ?? Self.defaultSourcePriorities
     }
 
-    /// Selects exactly one monitoring source for a provider. Observations from
-    /// other sources remain cached so switching is immediate, but they cannot
-    /// influence the provider's canonical task list.
-    public mutating func setActiveSource(
-        _ source: AgentObservationSource,
-        for provider: AgentProviderID
-    ) {
-        activeSources[provider] = source
+    public mutating func setSourcePriorities(_ priorities: [AgentProviderID: [AgentObservationSource]]) {
+        sourcePriorities = priorities
+    }
+
+    /// A transport failure excludes its cached observations immediately;
+    /// recovery still needs an unexpired event before the source can win.
+    public mutating func setSourceAvailable(_ available: Bool, source: AgentObservationSource) {
+        if available { unavailableSources.remove(source) }
+        else { unavailableSources.insert(source) }
+    }
+
+    /// Explicit single-source mode for clients that intentionally restrict a provider.
+    public mutating func setActiveSource(_ source: AgentObservationSource, for provider: AgentProviderID) {
+        sourcePriorities[provider] = [source]
     }
 
     public func activeSource(for provider: AgentProviderID) -> AgentObservationSource? {
@@ -86,20 +104,54 @@ public struct AgentStateAggregator: Sendable {
     ) {
         for observation in incoming where observation.source == source {
             let key = canonicalID(for: observation)
+            if let previous = observations[key]?[source], previous.timestamp > observation.timestamp { continue }
+            let previous = observations[key]?[source]
+            let changedTurn = observation.metadata["turn_id"]?.stringValue.map {
+                $0 != previous?.metadata["turn_id"]?.stringValue
+            } ?? false
+            if observation.status != .complete || changedTurn {
+                acknowledgedCompletions[key]?.remove(source)
+                completionStartedAt[key]?.removeValue(forKey: source)
+            }
+            if observation.status == .complete, completionStartedAt[key]?[source] == nil {
+                completionStartedAt[key, default: [:]][source] = observation.timestamp
+            }
             observations[key, default: [:]][source] = observation
+            latestObservationTimes[source] = max(latestObservationTimes[source] ?? .distantPast, observation.timestamp)
         }
     }
 
     public mutating func acknowledge(taskID: String, at date: Date = Date()) {
-        acknowledgedAt[taskID] = date
+        guard let task = tasks(now: date).first(where: { $0.id == taskID }),
+              task.state == .complete else { return }
+        acknowledgedCompletions[taskID, default: []].insert(task.authoritativeSource)
     }
 
-    public mutating func tasks(now: Date = Date()) -> [CanonicalAgentTask] {
+    public mutating func tasks(now: Date = Date(), completionAutoClearAfter: TimeInterval? = nil) -> [CanonicalAgentTask] {
         prune(now: now)
+        if let seconds = completionAutoClearAfter, seconds.isFinite, seconds > 0 {
+            for (id, sources) in completionStartedAt {
+                for (source, start) in sources where now.timeIntervalSince(start) >= seconds {
+                    acknowledgedCompletions[id, default: []].insert(source)
+                }
+            }
+        }
+        // Select the provider's whole snapshot, never a separate winner for
+        // each task. Lower-priority sources keep receiving and caching events.
+        var available: [AgentProviderID: Set<AgentObservationSource>] = [:]
+        for values in observations.values {
+            for observation in values.values where observation.status != .unassigned
+                && !unavailableSources.contains(observation.source) {
+                available[observation.provider, default: []].insert(observation.source)
+            }
+        }
+        activeSources = sourcePriorities.reduce(into: [:]) { result, item in
+            result[item.key] = item.value.first { available[item.key]?.contains($0) == true }
+        }
         return observations.compactMap { id, values in
             guard let provider = values.values.first?.provider,
                   let activeSource = activeSources[provider],
-                  let activeObservation = values[activeSource]
+                  let activeObservation = values[activeSource], activeObservation.status != .unassigned
             else { return nil }
             return derive(
                 id: id,
@@ -127,8 +179,11 @@ public struct AgentStateAggregator: Sendable {
             }
             if retained.isEmpty {
                 observations.removeValue(forKey: id)
-                acknowledgedAt.removeValue(forKey: id)
+                acknowledgedCompletions.removeValue(forKey: id)
+                completionStartedAt.removeValue(forKey: id)
             } else {
+                acknowledgedCompletions[id] = acknowledgedCompletions[id]?.intersection(Set(retained.keys))
+                completionStartedAt[id] = completionStartedAt[id]?.filter { retained[$0.key] != nil }
                 observations[id] = retained
             }
         }
@@ -139,7 +194,7 @@ public struct AgentStateAggregator: Sendable {
         observations values: [AgentObservationSource: UnifiedTaskObservation]
     ) -> CanonicalAgentTask? {
         guard let authoritative = values.values.first else { return nil }
-        let acknowledged = acknowledgedAt[id].map { $0 >= authoritative.timestamp } ?? false
+        let acknowledged = acknowledgedCompletions[id]?.contains(authoritative.source) ?? false
         let state: UnifiedAgentState = acknowledged && authoritative.status == .complete
             ? .idle : authoritative.status
         return CanonicalAgentTask(

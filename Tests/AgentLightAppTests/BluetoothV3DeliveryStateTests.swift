@@ -31,7 +31,8 @@ func bluetoothV3DeliveryProof() throws {
     let wrap = delivery.acknowledge(try receipt(0, digest: AgentWireV3Encoder.digest(packet)), at: 23)
     #expect(wrap)
     delivery.sending(packet, at: 24)
-    #expect(delivery.provenSnapshot(at: 24) == nil)
+    #expect(delivery.provenSnapshot(at: 24)?.generation == 7) // Same binding keeps its proof.
+    #expect(delivery.proofAt == nil) // State sync still requires a fresh receipt.
     let stale = delivery.acknowledge(proof, at: 25)
     #expect(!stale)
 }
@@ -106,4 +107,61 @@ func bluetoothV3PriorReceiptIsNotCurrentProof() throws {
     let expiredAccepted = delivery.acknowledge(expired, at: 33)
     #expect(!expiredAccepted)
     #expect(delivery.needsRecovery(at: 33))
+}
+
+@Test("state updates retain mapping proof while rebinding immediately revokes it")
+func responsiveV3MappingAuthority() throws {
+    func packet(_ generation: UInt32, _ state: UnifiedAgentState) throws -> LightingPacketV3 {
+        try LightingPacketV3.snapshot(PhysicalAgentKeySnapshot(generation: generation, managedMask: 3,
+            states: [.thinking, state] + Array(repeating: .unassigned, count: 8)),
+            features: [.taskSwitching], leaseSeconds: 20)
+    }
+    func receipt(_ packet: LightingPacketV3, _ sequence: UInt8) throws -> AgentDiagnosticCommitReceipt {
+        let digest = AgentWireV3Encoder.digest(packet)
+        return try AgentDiagnosticCommitReceipt(frame: AgentDiagnosticFrame(type: .commitReceipt,
+            nonce: 0, payload: [sequence, 0, 0, 0, 9, UInt8(truncatingIfNeeded: digest), UInt8(digest >> 8), 255]))
+    }
+    var delivery = BluetoothV3DeliveryState()
+    let initial = try packet(1, .thinking)
+    delivery.sending(initial, at: 0)
+    #expect(delivery.acknowledge(try receipt(initial, 1), at: 3))
+    let updated = try packet(1, .complete)
+    delivery.sending(updated, at: 4)
+    #expect(delivery.revision == 1)
+    #expect(delivery.proofAt == nil)
+    var events = BluetoothAgentKeyEventV3Filter()
+    let event = try BluetoothAgentKeyEventV3(key: 0, generation: 1, eventSequence: 1, firmwareBootID: 2)
+    let acceptedEvent = events.accept(event, negotiated: true, firmwareBootID: 2,
+        provenSnapshot: delivery.provenSnapshot(at: 4.7), taskSwitching: true)
+    #expect(acceptedEvent)
+    #expect(!delivery.acknowledge(try receipt(initial, 2), at: 5))
+    #expect(delivery.provenSnapshot(at: 5) != nil)
+    delivery.sending(try packet(2, .complete), at: 6)
+    #expect(delivery.revision == 0)
+    #expect(delivery.provenSnapshot(at: 6) == nil)
+    #expect(!delivery.acknowledge(try receipt(updated, 3), at: 7))
+    #expect(delivery.provenSnapshot(at: 7) == nil)
+}
+
+@Test("heartbeats of an old state cannot hide a lost delta indefinitely")
+func responsiveV3ConvergenceDeadline() throws {
+    let initial = try LightingPacketV3.snapshot(PhysicalAgentKeySnapshot(generation: 1, managedMask: 1,
+        states: [.thinking] + Array(repeating: .unassigned, count: 9)), features: [.taskSwitching], leaseSeconds: 20)
+    let next = try LightingPacketV3.snapshot(PhysicalAgentKeySnapshot(generation: 1, managedMask: 1,
+        states: [.complete] + Array(repeating: .unassigned, count: 9)), features: [.taskSwitching], leaseSeconds: 20)
+    let digest = AgentWireV3Encoder.digest(initial)
+    func receipt(_ sequence: UInt8) throws -> AgentDiagnosticCommitReceipt {
+        try AgentDiagnosticCommitReceipt(frame: AgentDiagnosticFrame(type: .commitReceipt, nonce: 0,
+            payload: [sequence, 0, 0, 0, 9, UInt8(truncatingIfNeeded: digest), UInt8(digest >> 8), 255]))
+    }
+    var delivery = BluetoothV3DeliveryState()
+    delivery.sending(initial, at: 0)
+    #expect(delivery.acknowledge(try receipt(1), at: 2))
+    delivery.sending(next, at: 3) // Simulate a dropped delta, then healthy old-state heartbeat.
+    #expect(!delivery.acknowledge(try receipt(2), at: 15))
+    #expect(delivery.provenSnapshot(at: 23) != nil)
+    #expect(delivery.needsRecovery(at: 23))
+    let recovery = delivery.takeRecovery(at: 23)
+    #expect(recovery == .snapshot)
+    #expect(!delivery.needsRecovery(at: 24))
 }

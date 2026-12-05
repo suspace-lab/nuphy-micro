@@ -116,7 +116,7 @@ struct KeyboardSceneView: View {
             ZStack(alignment: .topLeading) {
                 backgroundColor
 
-                if spatialEffect.progress > 0 {
+                if spatialEffect.progress > 0 && spatialEffect.maximumBlur > 0 {
                     spatialEffectLayer(
                         outerFrame: fittedOuterCase,
                         innerFrame: fittedInnerCase,
@@ -281,7 +281,9 @@ struct KeyboardSceneView: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: radius, style: .circular))
         .scaleEffect(state.clampedScale)
-        .opacity(state.clampedOpacity)
+        .opacity(state.clampedOpacity * (spatialEffect.maximumBlur == 0
+            ? 1 - spatialEffect.maximumFade * spatialEffect.strength(at: CGPoint(x: key.frame.midX, y: key.frame.midY))
+            : 1))
         .blur(radius: state.clampedBlurAmount)
         .onTapGesture {
             onKeyTap?(key)

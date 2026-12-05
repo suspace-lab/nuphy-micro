@@ -32,18 +32,18 @@ int main(void) {
     assert(count == 46u);
     assert_frame_header(symbols, AGENT_CONTROL_HELLO, 9u);
     assert((decode_byte(symbols, AGENT_CONTROL_SYNC_SIZE + 3u * 4u + 3u * 8u) &
-            AGENT_CONTROL_CAPABILITY_AGENT_WIRE_V2) != 0);
+            AGENT_CONTROL_CAPABILITY_AGENT_WIRE_V2) == 0);
     assert((decode_byte(symbols, AGENT_CONTROL_SYNC_SIZE + 3u * 4u + 3u * 8u) &
             AGENT_CONTROL_CAPABILITY_DIAGNOSTICS) == 0);
 
     count = agent_control_encode_commit_receipt_values(
-        17u, AGENT_COMMIT_V2_SNAPSHOT, 0x6fb8u, 9u,
+        17u, AGENT_COMMIT_V3_STATE, 0x6fb8u, 9u,
         symbols, sizeof(symbols));
     assert(count == 43u);
     assert_frame_header(symbols, AGENT_CONTROL_COMMIT_RECEIPT, 8u);
     assert(decode_byte(symbols, AGENT_CONTROL_SYNC_SIZE + 3u * 4u) == 17u);
     assert(decode_byte(symbols, AGENT_CONTROL_SYNC_SIZE + 3u * 8u) ==
-        AGENT_COMMIT_V2_SNAPSHOT);
+        AGENT_COMMIT_V3_STATE);
 
     /* Diagnostics-off leaves request parsing out of the image. */
     assert(!agent_light_take_diagnostic_request(&transport, NULL));

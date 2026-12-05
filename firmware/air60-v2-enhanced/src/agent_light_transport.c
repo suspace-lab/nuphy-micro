@@ -161,6 +161,7 @@ void agent_light_release(agent_light_transport_t *transport) {
     clear_state(&transport->state);
     clear_v2_state(&transport->v2_state);
     transport->v2_supported = false;
+    transport->hello_response_pending = false;
     transport->v2_authoritative = false;
     reset_decoder(transport, "release");
 }
@@ -171,10 +172,6 @@ static void renew_wire(agent_light_transport_t *transport, uint32_t now) {
             transport->firmware_boot_id, transport->diagnostic_capture_id, (unsigned long)now);
     transport->wire_fast = true;
     transport->wire_fast_deadline = now + AGENT_WIRE_FAST_TTL_MS;
-}
-
-static void renew_state(agent_light_transport_t *transport, uint32_t now) {
-    transport->state.last_update_ms = now;
 }
 
 static uint32_t part_timeout_ms(const agent_light_transport_t *transport) {
@@ -200,42 +197,6 @@ static void record_commit(
     transport->last_commit_kind = kind;
 }
 
-static void commit_snapshot(agent_light_transport_t *transport, uint32_t now) {
-    if (agent_light_snapshot_crc4(transport->pending_snapshot) != transport->snapshot_crc) {
-        reject_packet(transport, AGENT_REJECT_SNAPSHOT_CRC);
-        transport->snapshot_pending = false;
-        return;
-    }
-    agent_light_state_t candidate = transport->state;
-    for (uint8_t key = 0; key < AGENT_LIGHT_KEY_COUNT; key++) {
-        candidate.keys[key] = (agent_state_t)((transport->pending_snapshot >> (key * 2u)) & 3u);
-        candidate.events[key].active = false;
-    }
-    candidate.synced = true;
-    candidate.last_update_ms = now;
-    transport->state = candidate;
-    transport->snapshot_pending = false;
-    transport->accepted_packets++;
-    transport->committed_snapshots++;
-    record_commit(transport, now, AGENT_COMMIT_SNAPSHOT);
-    renew_wire(transport, now);
-    AGENT_WIRE_LOG("agentdiag v=1 boot=%u capture=%u stage=commit seq=%lu kind=snapshot tick=%lu\n",
-        transport->firmware_boot_id, transport->diagnostic_capture_id,
-        (unsigned long)transport->commit_sequence, (unsigned long)now);
-}
-
-static uint8_t v2_crc4(uint8_t frame_kind, uint32_t payload, uint8_t bit_count) {
-    uint8_t crc = (uint8_t)(0x0Au ^ frame_kind);
-    for (uint8_t shift = 0; shift < bit_count; shift += 4u)
-        crc ^= (uint8_t)((payload >> shift) & 0x0Fu);
-    return crc & 0x0Fu;
-}
-
-static bool v2_is_commit(uint8_t logical) {
-    return logical >= AGENT_WIRE_V2_RESERVED_FIRST &&
-        logical <= AGENT_WIRE_V2_RESERVED_LAST;
-}
-
 static void reset_v2_frame(agent_light_transport_t *transport) {
     transport->v2_frame_pending = false;
     transport->v2_frame_kind = 0;
@@ -246,281 +207,26 @@ static void reset_v2_frame(agent_light_transport_t *transport) {
     transport->v2_frame_deadline = 0;
 }
 
-static bool v2_commit_frame(
-    agent_light_transport_t *transport,
-    uint8_t commit,
-    uint32_t now) {
-    uint8_t kind = transport->v2_frame_kind;
-    uint8_t expected_crc = (uint8_t)(commit & 0x0Fu);
-    if (!v2_is_commit(commit) ||
-        expected_crc != v2_crc4(
-            kind, transport->v2_pending_payload, transport->v2_pending_bit_count)) {
-        reset_v2_frame(transport);
-        reject_packet(transport, AGENT_REJECT_SNAPSHOT_CRC);
-        return false;
-    }
-
-    if (!transport->v2_supported) {
-        reset_v2_frame(transport);
-        reject_packet(transport, AGENT_REJECT_EXPIRED_STATE);
-        return false;
-    }
-
-    if (kind == 2u) { /* SNAPSHOT: six 3-bit states plus selected (3 bits). */
-        if (transport->v2_state.active_key_count == 0 ||
-            transport->v2_state.active_key_count > NUPHYBAR_SLOT_COUNT) {
-            reset_v2_frame(transport);
-            reject_packet(transport, AGENT_REJECT_METADATA_RANGE);
-            return false;
-        }
-        agent_light_v2_state_t candidate = transport->v2_state;
-        for (uint8_t slot = 0; slot < NUPHYBAR_SLOT_COUNT; slot++) {
-            uint8_t state = (uint8_t)((transport->v2_pending_payload >> (slot * 3u)) & 7u);
-            if (state > NUPHYBAR_ERROR) {
-                reset_v2_frame(transport);
-                reject_packet(transport, AGENT_REJECT_SNAPSHOT_ORDER);
-                return false;
-            }
-            candidate.slots[slot] = state;
-        }
-        uint8_t selected = (uint8_t)((transport->v2_pending_payload >> 18u) & 7u);
-        if (selected != 7u &&
-            (selected >= NUPHYBAR_SLOT_COUNT ||
-             selected >= candidate.active_key_count ||
-             candidate.slots[selected] == NUPHYBAR_UNASSIGNED)) {
-            reset_v2_frame(transport);
-            reject_packet(transport, AGENT_REJECT_METADATA_RANGE);
-            return false;
-        }
-        uint8_t next_selected = selected == 7u
-            ? AGENT_LIGHT_SELECTED_NONE : selected;
-        nuphybar_selection_transition_update(
-            &candidate.selection_transition,
-            candidate.selected_slot,
-            next_selected,
-            now);
-        candidate.selected_slot = next_selected;
-        candidate.synced = true;
-        candidate.last_update_ms = now;
-        transport->v2_state = candidate;
-        transport->v2_authoritative = true;
-        /* Once a versioned six-state snapshot commits, an older four-state
-         * overlay must not be able to paint a stale Complete/Error value. */
-        clear_state(&transport->state);
-        reset_v2_frame(transport);
-        transport->accepted_packets++;
-        transport->v2_committed_snapshots++;
-        record_commit(transport, now, AGENT_COMMIT_V2_SNAPSHOT);
-        renew_wire(transport, now);
-        return true;
-    }
-
-    if (kind == 3u) { /* DELTA: slot (3 bits) + six-state value (3 bits). */
-        if (!transport->v2_state.synced) {
-            reset_v2_frame(transport);
-            reject_packet(transport, AGENT_REJECT_EXPIRED_STATE);
-            return false;
-        }
-        uint8_t slot = (uint8_t)(transport->v2_pending_payload & 7u);
-        uint8_t state = (uint8_t)((transport->v2_pending_payload >> 3u) & 7u);
-        if (slot >= NUPHYBAR_SLOT_COUNT || state > NUPHYBAR_ERROR ||
-            slot >= transport->v2_state.active_key_count) {
-            reset_v2_frame(transport);
-            reject_packet(transport, AGENT_REJECT_METADATA_RANGE);
-            return false;
-        }
-        transport->v2_state.slots[slot] = state;
-        if (state == NUPHYBAR_UNASSIGNED && transport->v2_state.selected_slot == slot) {
-            nuphybar_selection_transition_update(
-                &transport->v2_state.selection_transition,
-                transport->v2_state.selected_slot,
-                AGENT_LIGHT_SELECTED_NONE,
-                now);
-            transport->v2_state.selected_slot = AGENT_LIGHT_SELECTED_NONE;
-        }
-        transport->v2_state.last_update_ms = now;
-        transport->v2_authoritative = true;
-        reset_v2_frame(transport);
-        transport->accepted_packets++;
-        transport->v2_committed_deltas++;
-        record_commit(transport, now, AGENT_COMMIT_V2_DELTA);
-        renew_wire(transport, now);
-        return true;
-    }
-
-    if (kind == 4u) { /* CONFIGURATION: active count, features, brightness. */
-        uint8_t active = (uint8_t)(transport->v2_pending_payload & 7u);
-        uint8_t features = (uint8_t)((transport->v2_pending_payload >> 3u) & 7u);
-        uint8_t brightness = (uint8_t)((transport->v2_pending_payload >> 6u) & 0x0Fu);
-        if (active == 0u || active > NUPHYBAR_SLOT_COUNT) {
-            reset_v2_frame(transport);
-            reject_packet(transport, AGENT_REJECT_METADATA_RANGE);
-            return false;
-        }
-        transport->v2_state.active_key_count = active;
-        transport->v2_state.features = features;
-        transport->v2_state.brightness_level = brightness;
-        /* Configuration precedes the following atomic snapshot. A smaller
-         * active prefix can temporarily make the old selected slot invalid;
-         * clear it here and let the snapshot install the new selection. */
-        if (transport->v2_state.selected_slot != AGENT_LIGHT_SELECTED_NONE &&
-            transport->v2_state.selected_slot >= active) {
-            nuphybar_selection_transition_update(
-                &transport->v2_state.selection_transition,
-                transport->v2_state.selected_slot,
-                AGENT_LIGHT_SELECTED_NONE,
-                now);
-            transport->v2_state.selected_slot = AGENT_LIGHT_SELECTED_NONE;
-        }
-        transport->v2_state.last_update_ms = now;
-        reset_v2_frame(transport);
-        transport->accepted_packets++;
-        transport->v2_committed_configurations++;
-        record_commit(transport, now, AGENT_COMMIT_V2_CONFIGURATION);
-        renew_wire(transport, now);
-        return true;
-    }
-
-    reset_v2_frame(transport);
-    reject_packet(transport, AGENT_REJECT_UNKNOWN_LOGICAL);
-    return false;
-}
-
-/* Returns true when the logical was consumed by the v2 state machine. */
-static bool handle_v2_logical(
-    agent_light_transport_t *transport,
-    uint8_t logical,
-    uint32_t now) {
-    if (transport->v2_frame_pending) {
-        transport->v2_frame_deadline = now + part_timeout_ms(transport);
-        if (transport->v2_frame_kind == 0u) {
-            if (logical == 119u || logical == 121u || logical == 122u) {
-                reset_v2_frame(transport);
-                agent_wire_v3_begin(&transport->v3, logical, now);
-                renew_wire(transport, now);
-                return true;
-            }
-            if (transport->v3.claimed && logical != AGENT_WIRE_V2_TYPE_HELLO) {
-                reset_v2_frame(transport);
-                reject_packet(transport, AGENT_REJECT_UNKNOWN_LOGICAL);
-                return true;
-            }
-            if (logical < AGENT_WIRE_V2_RESERVED_FIRST + 1u ||
-                logical > AGENT_WIRE_V2_TYPE_HEARTBEAT) {
-                reset_v2_frame(transport);
-                reject_packet(transport, AGENT_REJECT_SNAPSHOT_ORDER);
-                return true;
-            }
-            transport->v2_frame_kind = logical - AGENT_WIRE_V2_RESERVED_FIRST;
-            switch (logical) {
-            case AGENT_WIRE_V2_TYPE_HELLO:
-                /* An old/new App starts with v2 HELLO. Retire any old v3
-                 * epoch so its unknown generation cannot block negotiation. */
-                agent_wire_v3_init(&transport->v3);
-                /* HELLO is the ownership handoff from the compact/legacy
-                 * decoder. Drop any half-frame and stale four-state overlay,
-                 * but keep the last atomically committed v2 state rendering
-                 * while a new configuration/snapshot is negotiated. Receipt
-                 * loss is not evidence that the device lost that state, and
-                 * clearing here exposed stock lighting during every recovery. */
-                clear_state(&transport->state);
-                transport->v2_supported = true;
-                transport->v2_authoritative = transport->v2_state.synced;
-                if (transport->v2_state.synced)
-                    transport->v2_state.last_update_ms = now;
-                transport->v2_hello_count++;
-                reset_decoder(transport, "v2-hello");
-                transport->accepted_packets++;
-                renew_wire(transport, now);
-                return true;
-            case AGENT_WIRE_V2_TYPE_RELEASE:
-                agent_light_release(transport);
-                transport->accepted_packets++;
-                transport->release_count++;
-                transport->v2_release_count++;
-                record_commit(transport, now, AGENT_COMMIT_RELEASE);
-                renew_wire(transport, now);
-                return true;
-            case AGENT_WIRE_V2_TYPE_HEARTBEAT:
-                if (!transport->v2_supported) {
-                    reset_v2_frame(transport);
-                    reject_packet(transport, AGENT_REJECT_EXPIRED_STATE);
-                    return true;
-                }
-                if (transport->v2_state.synced) transport->v2_state.last_update_ms = now;
-                reset_v2_frame(transport);
-                transport->accepted_packets++;
-                renew_wire(transport, now);
-                return true;
-            case AGENT_WIRE_V2_TYPE_SNAPSHOT:
-                transport->v2_expected_fragments = 3;
-                transport->v2_pending_bit_count = 21;
-                break;
-            case AGENT_WIRE_V2_TYPE_DELTA:
-                transport->v2_expected_fragments = 1;
-                transport->v2_pending_bit_count = 6;
-                break;
-            case AGENT_WIRE_V2_TYPE_CONFIGURATION:
-                transport->v2_expected_fragments = 2;
-                transport->v2_pending_bit_count = 10;
-                break;
-            default:
-                reset_v2_frame(transport);
-                reject_packet(transport, AGENT_REJECT_UNKNOWN_LOGICAL);
-                return true;
-            }
-            transport->v2_fragment_count = 0;
-            transport->v2_pending_payload = 0;
-            renew_wire(transport, now);
-            return true;
-        }
-
-        if (transport->v2_fragment_count < transport->v2_expected_fragments) {
-            /* FULL mode is a level-triggered register. The host inserts this
-             * reserved spacer when two adjacent payload fragments would be
-             * identical; it must not consume a fragment or alter the packed
-             * value. Valid v2 payload domains never produce 127. */
-            if (logical == AGENT_WIRE_V2_FULL_TRANSITION_SPACER) {
-                renew_wire(transport, now);
-                return true;
-            }
-            transport->v2_pending_payload |= (uint32_t)(logical & 0x7Fu) <<
-                (transport->v2_fragment_count * 7u);
-            transport->v2_fragment_count++;
-            renew_wire(transport, now);
-            return true;
-        }
-        /* A final payload fragment may equal the CRC-bearing commit code.
-         * In that case the FULL sender inserts 127 to create a visible level
-         * transition before the real commit. At this point 127 is a spacer
-         * unless it is itself the valid CRC code (CRC=15), in which case it
-         * must be committed normally. */
-        uint8_t expected_commit = AGENT_WIRE_V2_COMMIT_BASE |
-            v2_crc4(
-                transport->v2_frame_kind,
-                transport->v2_pending_payload,
-                transport->v2_pending_bit_count);
-        if (logical == AGENT_WIRE_V2_FULL_TRANSITION_SPACER &&
-            expected_commit != AGENT_WIRE_V2_FULL_TRANSITION_SPACER) {
-            renew_wire(transport, now);
-            return true;
-        }
-        (void)v2_commit_frame(transport, logical, now);
-        return true;
-    }
-
-    if (logical == AGENT_WIRE_V2_VERSION_MARKER) {
+/* V3 envelope discovery never creates an input owner or renews its lease. */
+static bool handle_v3_header(agent_light_transport_t *transport, uint8_t logical, uint32_t now) {
+    if (logical == 126u) {
         transport->v2_frame_pending = true;
-        transport->v2_frame_kind = 0;
-        transport->v2_fragment_count = 0;
-        transport->v2_expected_fragments = 0;
-        transport->v2_pending_payload = 0;
-        transport->v2_pending_bit_count = 0;
         transport->v2_frame_deadline = now + part_timeout_ms(transport);
-        renew_wire(transport, now);
         return true;
     }
-    return false;
+    if (!transport->v2_frame_pending) return false;
+    reset_v2_frame(transport);
+    if (logical == 112u) {
+        transport->v3.rebind_allowed = true;
+        transport->hello_response_pending = true;
+        transport->accepted_packets++;
+        renew_wire(transport, now);
+    } else if (logical == 119u || (logical >= 121u && logical <= 125u)) {
+        agent_wire_v3_begin(&transport->v3, logical, now);
+    } else {
+        reject_packet(transport, AGENT_REJECT_UNKNOWN_LOGICAL);
+    }
+    return true;
 }
 
 static void handle_logical(agent_light_transport_t *transport, uint8_t logical, uint32_t now) {
@@ -531,11 +237,11 @@ static void handle_logical(agent_light_transport_t *transport, uint8_t logical, 
             int8_t result = agent_wire_v3_feed(&transport->v3, logical, now);
             if (result < 0) reject_packet(transport, AGENT_REJECT_SNAPSHOT_CRC);
             else renew_wire(transport, now);
-            if (result > 0) {
+            if (result == 1) {
                 clear_state(&transport->state);
                 clear_v2_state(&transport->v2_state);
                 transport->v2_authoritative = false;
-                transport->v2_supported = true;
+                transport->v2_supported = false;
                 transport->accepted_packets++;
                 if (transport->v3.packet[2] == 3u) record_commit(transport, now, AGENT_COMMIT_RELEASE);
                 else record_commit(transport, now, AGENT_COMMIT_V3_STATE);
@@ -601,171 +307,15 @@ static void handle_logical(agent_light_transport_t *transport, uint8_t logical, 
         return;
     }
 #endif
-    if (handle_v2_logical(transport, logical, now)) return;
-    if (transport->v3.claimed) return;
-    if (transport->metadata_step == 1) {
-        uint8_t count = (logical & 0x0fu) + 1u;
-        if ((logical & 0x60u) != 0 || count > AGENT_LIGHT_KEY_COUNT) {
-            transport->metadata_step = 0;
-            reject_packet(transport, AGENT_REJECT_METADATA_RANGE);
-            return;
-        }
-        transport->pending_active_key_count = count;
-        transport->pending_features = (logical & 0x10u)
-            ? AGENT_LIGHT_FEATURE_SLOT_LIGHTS : 0;
-        transport->metadata_step = 2;
-        renew_wire(transport, now);
-        return;
-    }
-    if (transport->metadata_step == 2) {
-        if (logical != AGENT_CONTROL_METADATA_B) {
-            transport->metadata_step = 0;
-            reject_packet(transport, AGENT_REJECT_METADATA_ORDER);
-            return;
-        }
-        transport->metadata_step = 3;
-        renew_wire(transport, now);
-        return;
-    }
-    if (transport->metadata_step == 3) {
-        uint8_t selected = logical & 0x0fu;
-        if ((logical & 0x40u) != 0 ||
-            (selected != 15u && selected >= transport->pending_active_key_count)) {
-            transport->metadata_step = 0;
-            reject_packet(transport, AGENT_REJECT_METADATA_RANGE);
-            return;
-        }
-        if (logical & 0x10u) transport->pending_features |= AGENT_LIGHT_FEATURE_STATUS_BAR;
-        if (logical & 0x20u) transport->pending_features |= AGENT_LIGHT_FEATURE_TASK_SWITCHING;
-        transport->state.active_key_count = transport->pending_active_key_count;
-        transport->state.features = transport->pending_features;
-        uint8_t next_selected = selected == 15u
-            ? AGENT_LIGHT_SELECTED_NONE : selected;
-        nuphybar_selection_transition_update(
-            &transport->state.selection_transition,
-            transport->state.selected_key,
-            next_selected,
-            now);
-        transport->state.selected_key = next_selected;
-        transport->metadata_step = 0;
-        transport->accepted_packets++;
-        transport->committed_metadata++;
-        record_commit(transport, now, AGENT_COMMIT_METADATA);
-        renew_wire(transport, now);
-        AGENT_WIRE_LOG("agentdiag v=1 boot=%u capture=%u stage=commit seq=%lu kind=metadata tick=%lu\n",
-            transport->firmware_boot_id, transport->diagnostic_capture_id,
-            (unsigned long)transport->commit_sequence, (unsigned long)now);
-        return;
-    }
-
-    if (transport->snapshot_pending) {
-        uint8_t fragment = logical >> 5;
-        if (fragment != transport->snapshot_fragment || fragment >= 4) {
-            transport->snapshot_pending = false;
-            reject_packet(transport, AGENT_REJECT_SNAPSHOT_ORDER);
-            return;
-        }
-        transport->pending_snapshot |= (uint32_t)(logical & 0x1f) << (fragment * 5u);
-        transport->snapshot_fragment++;
-        transport->snapshot_deadline = now + part_timeout_ms(transport);
-        renew_wire(transport, now);
-        if (transport->snapshot_fragment == 4) commit_snapshot(transport, now);
-        return;
-    }
-
-    if (logical >= AGENT_SNAPSHOT_START && logical <= AGENT_SNAPSHOT_START_LAST) {
-        transport->snapshot_pending = true;
-        transport->snapshot_crc = logical & 0x0f;
-        transport->snapshot_fragment = 0;
-        transport->pending_snapshot = 0;
-        transport->snapshot_deadline = now + part_timeout_ms(transport);
-        renew_wire(transport, now);
-        return;
-    }
-    if (logical == AGENT_CONTROL_METADATA_A) {
-        transport->metadata_step = 1;
-        renew_wire(transport, now);
-        return;
-    }
+    if (handle_v3_header(transport, logical, now)) return;
 #if NUPHYBAR_DIAGNOSTICS_ENABLE
     if (logical == AGENT_CONTROL_DIAGNOSTIC_REQUEST) {
         transport->diagnostic_step = 1;
         transport->diagnostic_request_deadline = now + part_timeout_ms(transport);
-        renew_wire(transport, now);
         return;
     }
 #endif
-    if (logical < 40) {
-        renew_wire(transport, now);
-        if (!transport->state.synced) {
-            reject_packet(transport, AGENT_REJECT_EXPIRED_STATE);
-            return;
-        }
-        uint8_t key = logical >> 2;
-        transport->state.keys[key] = (agent_state_t)(logical & 3u);
-        transport->state.events[key].active = false;
-        transport->accepted_packets++;
-        transport->committed_deltas++;
-        renew_state(transport, now);
-        record_commit(transport, now, AGENT_COMMIT_DELTA);
-        AGENT_WIRE_LOG("agentdiag v=1 boot=%u capture=%u stage=commit seq=%lu kind=delta slot=%u tick=%lu\n",
-            transport->firmware_boot_id, transport->diagnostic_capture_id,
-            (unsigned long)transport->commit_sequence, key, (unsigned long)now);
-        return;
-    }
-    if (logical < 80) {
-        renew_wire(transport, now);
-        if (!transport->state.synced) {
-            reject_packet(transport, AGENT_REJECT_EXPIRED_STATE);
-            return;
-        }
-        uint8_t value = logical - 40u;
-        uint8_t key = value >> 2;
-        agent_event_t *event = &transport->state.events[key];
-        event->active = true;
-        event->type = (agent_event_type_t)(value & 3u);
-        /* Complete and error are Codex Micro task states, not toast-like
-         * notifications. Keep them until the next authoritative snapshot or
-         * slot delta explicitly clears the event. The remaining event kinds
-         * retain bounded lifetimes because they are genuinely transient. */
-        event->deadline = (event->type == AGENT_EVENT_COMPLETE ||
-                           event->type == AGENT_EVENT_ERROR)
-            ? 0u : now + 1000u;
-        transport->accepted_packets++;
-        transport->committed_events++;
-        renew_state(transport, now);
-        record_commit(transport, now, AGENT_COMMIT_EVENT);
-        AGENT_WIRE_LOG("agentdiag v=1 boot=%u capture=%u stage=commit seq=%lu kind=event slot=%u tick=%lu\n",
-            transport->firmware_boot_id, transport->diagnostic_capture_id,
-            (unsigned long)transport->commit_sequence, key, (unsigned long)now);
-        return;
-    }
-    if (logical == AGENT_CONTROL_HEARTBEAT ||
-        logical == AGENT_CONTROL_HEARTBEAT_ALT_1 ||
-        logical == AGENT_CONTROL_HEARTBEAT_ALT_2) {
-        transport->accepted_packets++;
-        renew_wire(transport, now);
-        if (transport->state.synced) renew_state(transport, now);
-        AGENT_WIRE_LOG("agentdiag v=1 boot=%u capture=%u stage=rx kind=heartbeat tick=%lu\n",
-            transport->firmware_boot_id, transport->diagnostic_capture_id, (unsigned long)now);
-    } else if (logical == AGENT_CONTROL_RELEASE) {
-        agent_light_release(transport);
-        renew_wire(transport, now);
-        transport->accepted_packets++;
-        transport->release_count++;
-        record_commit(transport, now, AGENT_COMMIT_RELEASE);
-        AGENT_WIRE_LOG("agentdiag v=1 boot=%u capture=%u stage=commit seq=%lu kind=release tick=%lu\n",
-            transport->firmware_boot_id, transport->diagnostic_capture_id,
-            (unsigned long)transport->commit_sequence, (unsigned long)now);
-    } else if (logical == AGENT_CONTROL_RESYNC) {
-        transport->state.synced = false;
-        transport->accepted_packets++;
-        renew_wire(transport, now);
-        AGENT_WIRE_LOG("agentdiag v=1 boot=%u capture=%u stage=rx kind=resync tick=%lu\n",
-            transport->firmware_boot_id, transport->diagnostic_capture_id, (unsigned long)now);
-    } else {
-        reject_packet(transport, AGENT_REJECT_UNKNOWN_LOGICAL);
-    }
+    reject_packet(transport, AGENT_REJECT_UNKNOWN_LOGICAL);
 }
 
 static void feed_safe(agent_light_transport_t *transport, uint8_t raw, uint32_t now) {

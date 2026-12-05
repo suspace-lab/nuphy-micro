@@ -1,6 +1,6 @@
 # Lighting Protocol v3：USB 十键候选实现
 
-状态：experimental，已接入 App 与 Air60 V2 ANSI enhanced 固件；仅构建/自动测试验证，尚未刷机或实机验证。Bluetooth 生产链路仍为 Agent Wire v2 六槽，本文件不声明 BLE 十键支持。
+状态：experimental，已接入 App 与 Air60 V2 ANSI enhanced 固件；仅构建/自动测试验证，尚未刷机或实机验证。Bluetooth 同样仅使用 V3，参见 BLE 协议文档。
 
 ## 语义与所有权
 
@@ -14,13 +14,13 @@ Codex Micro 仍是六槽上游，不是物理键盘模型。App 将各来源任�
 - slotLights、statusBar、taskSwitching 是独立特性；当前 App 随 slotLights 同时开启 taskSwitching。
 - aggregate 优先级：error > requiresInput > thinking > complete > idle > unassigned。
 
-USB v2 与 v3 的最后一份**被接受**的包决定 USB 所有权，另一版本的 active 状态被释放。旧 heartbeat 不能从另一版本夺回所有权。USB/BLE 切换时清除两份 USB 状态。新协议不修改 Caps Lock 或 NRF descriptor。
+USB 只接受 V3 包；V2 快照、heartbeat、release 和事件全部拒绝，不能改变或续租 V3 状态。USB/BLE 切换时清除旧会话。新协议不修改 Caps Lock 或 NRF descriptor。
 
 ## 兼容能力协商
 
 继续使用 32 字节 VIA Raw HID，custom channel `0x00`，capability value `0x4F`，lighting value `0x4E`。
 
-能力回复的老前缀保持不变：report `[3...6] = 'N', 'B', 2, 16`。diagnostics metadata 仍位于 `[8...16]`。新增可选扩展：
+能力回复必须为 report `[3...6] = 'N', 'B', 3, 20`。diagnostics metadata 仍位于 `[8...16]`。以下 V3 描述字段也必须匹配：
 
 | Report 字节 | 值 | 含义 |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ USB v2 与 v3 的最后一份**被接受**的包决定 USB 所有权，另一版
 | 19 | `20` | packet 字节数 |
 | 20 | `10` | 物理键数 |
 
-四个扩展字段必须全部匹配，新 App 才使用 v3，否则保留 v2 六键。旧 App 忽略扩展，仍可向新固件发送 v2。连接事件携带协商结果，避免 connection/input 两条异步流的顺序影响协议选择。断开或重新 probe 后能力失效。
+四个描述字段必须全部匹配才启用 V3，否则设备不可用，不向设备发送状态。旧 App 的 V2 包被拒绝。连接事件携带协商结果，避免 connection/input 两条异步流的顺序影响协议选择。断开或重新 probe 后能力失效。
 
 ## 20 字节 packet
 
@@ -63,9 +63,9 @@ A5 03 01 BF 07 00 00 00 09 04 02 00 00 20 05 02 05 0A 00 16
 
 ## ACK、输入事件与恢复
 
-v3 ACK 仍放在 report `[3...22]`，kind=4，回显已接受的 generation；电量附加字段位于 `[23]=percent, [24]=charging, [25]=0x42`。v2 电量字段保持 `[19...21]`，不能混用。
+v3 ACK 仍放在 report `[3...22]`，kind=4，回显已接受的 generation；电量附加字段位于 `[23]=percent, [24]=charging, [25]=0x42`。不解析 V2 ACK。
 
-USB Agent Key report：`[0]=0xB6, [1]=3, [2]=1, [3]=keyIndex, [4...7]=generation, [31]=CRC8(report[0...30])`。App 对 v2 限制六键、v3 限制十键，且只路由当前 generation 的任务。
+USB Agent Key report：`[0]=0xB6, [1]=3, [2]=1, [3]=keyIndex, [4...7]=generation, [31]=CRC8(report[0...30])`。App 仅接受 V3 十键事件，且只路由当前 generation 的任务。
 
 - generation 使用 wrap-safe UInt32 序列比较。旧/重复 snapshot、disable 被忽略；heartbeat 必须匹配当前 active generation。
 - v3 错误 CRC、非法状态、mask、selected、reserved 或控制 payload 不提交、不续租；上一份完整快照保留到其原有 TTL。Raw HID 的完整 32 字节长度由入口校验。
@@ -78,7 +78,7 @@ USB Agent Key report：`[0]=0xB6, [1]=3, [2]=1, [3]=keyIndex, [4...7]=generation
 BLE 分阶段代码与接线边界见 [BLE 十键实施进度](BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md)。
 
 1. BLE 六键原始事件 usage 是 `0x87...0x8C`，电量 digits 是 `0x8D...0x96`。禁止将十键直接编码成 `base + index`。BLE v3 已接入版本化 snapshot/receipt 和组合报告事件，见上方 BLE 文档；FULL/SAFE/重连实机矩阵仍待验证。
-2. 现有诊断 schema v1 不能表达 v3 sparse mask；App 在 USB v3 会话关闭该 capture 入口，固件 legacy mirror 不能视为十键完整证明。后续需定义同一 canonical payload/digest 的 state/render proof。
+2. 旧诊断 schema v1 不能表达 v3 sparse mask，legacy mirror 不能作为十键证明。当前候选新增 USB kind 7 / BLE type 8 的只读十键 State/Render proof，见 [响应性修订](BLE_RESPONSIVE_V3.zh-CN.md)。
 3. 本实现不执行刷写。上线前需按开发规范验证 1/0 键、稀疏 mask、所有状态、短按/长按、换位、退出、断连、TTL、睡眠恢复及持续运行，并记录 App commit、固件 SHA-256 和官方恢复路径。
 
 ## 2026-09-04 验证记录

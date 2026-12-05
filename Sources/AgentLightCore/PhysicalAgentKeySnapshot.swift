@@ -80,3 +80,34 @@ public extension SlotAllocationResult {
         )
     }
 }
+
+public extension SlotAllocationConfiguration {
+    /// User bindings describe all ten physical keys, independently of transport
+    /// capability. Legacy delivery projects only the first six slots; it must
+    /// never move an unsupported assignment onto another provider's key.
+    static func physicalKeys(providers: [Int: AgentProviderID], supportedKeyCount _: Int) -> Self {
+        let partitions = [AgentProviderID.codex, .claudeCode].compactMap { provider in
+            let keys = providers.keys.sorted().filter { providers[$0] == provider }
+            return keys.isEmpty ? nil : SlotAllocationRule(keys: keys, provider: provider)
+        }
+        let codex = providers.keys.sorted().filter { providers[$0] == .codex }
+        let fixed = codex.prefix(CodexMicroSnapshot.slotCount).enumerated().map { slot, key in
+            SlotAllocationRule(keys: [key], source: AgentObservationSource.codexMicro.rawValue, sourceSlot: slot)
+        }
+        return Self(mode: .partitioned, activeKeyCount: PhysicalAgentKeySnapshot.keyCount,
+                    partitions: partitions, fixed: fixed)
+    }
+}
+
+public extension SlotAllocationConfiguration {
+    /// Explicit task bindings never fall back to unrelated live tasks.
+    /// Out-of-range keys remain in user preferences but cannot claim device slots.
+    static func customTaskKeys(_ bindings: [Int: SourceSessionID], supportedKeyCount: Int) -> Self {
+        let count = supportedKeyCount >= PhysicalAgentKeySnapshot.keyCount
+            ? PhysicalAgentKeySnapshot.keyCount : CodexMicroSnapshot.slotCount
+        return Self(mode: .partitioned, activeKeyCount: count, fixed: bindings.keys.sorted().compactMap { key in
+            guard (0..<count).contains(key), let id = bindings[key] else { return nil }
+            return SlotAllocationRule(keys: [key], sessionID: id)
+        })
+    }
+}

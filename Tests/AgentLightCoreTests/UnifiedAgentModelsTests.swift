@@ -144,3 +144,65 @@ func legacyUnifiedStateCompatibility() throws {
     #expect(decoded == .thinking)
     #expect(String(decoding: try JSONEncoder().encode(decoded), as: UTF8.self) == #""thinking""#)
 }
+
+@Test("Hook recent allocation replaces stale occupants and ignores state priority")
+func hookRecentAllocation() {
+    let old = unifiedSession("old", source: AgentObservationSource.nativeHooks.rawValue, state: .requiresInput, updatedAt: 1)
+    let new = unifiedSession("new", source: AgentObservationSource.nativeHooks.rawValue, updatedAt: 2)
+    let engine = SlotAllocationEngine(configuration: .init(activeKeyCount: 1))
+    let previous = engine.allocate(sessions: [old])
+    let result = engine.allocate(sessions: [old, new], previous: previous, hookStrategy: .recent)
+    #expect(result.assigned.map(\.session.id.rawValue) == ["new"])
+    #expect(result.overflowCount == 1)
+    #expect(engine.allocate(sessions: [old], previous: result, hookStrategy: .recent).assigned.first?.session.id == old.id)
+    #expect(engine.allocate(sessions: [], previous: result, hookStrategy: .recent).assigned.isEmpty)
+}
+
+@Test("Hook priority ranks attention then unread then running and preserves native slots")
+func hookPriorityAllocation() {
+    let sessions = [
+        unifiedSession("idle", source: AgentObservationSource.nativeHooks.rawValue, updatedAt: 100),
+        unifiedSession("working", source: AgentObservationSource.nativeHooks.rawValue, state: .thinking, updatedAt: 50),
+        unifiedSession("unread", source: AgentObservationSource.nativeHooks.rawValue, state: .complete, updatedAt: 20),
+        unifiedSession("waiting", source: AgentObservationSource.nativeHooks.rawValue, state: .requiresInput, updatedAt: 10),
+        unifiedSession("micro", source: AgentObservationSource.codexMicro.rawValue, sourceSlot: 0)
+    ]
+    let engine = SlotAllocationEngine(configuration: .init(activeKeyCount: 4))
+    let result = engine.allocate(sessions: sessions, hookStrategy: .priority, unreadTaskIDs: ["unread"])
+    #expect(result.assigned.map(\.session.id.rawValue) == ["micro", "waiting", "unread", "working"])
+    let recent = engine.allocate(sessions: sessions, previous: result, hookStrategy: .recent)
+    #expect(recent.assigned.map(\.session.id.rawValue) == ["micro", "idle", "working", "unread"])
+}
+
+@Test("Custom bindings reserve exact keys, survive missing tasks, and respect device capacity")
+func customTaskAllocation() {
+    let task = unifiedSession("chosen", source: AgentObservationSource.nativeHooks.rawValue, state: .thinking)
+    let other = unifiedSession("other", source: AgentObservationSource.nativeHooks.rawValue, state: .requiresInput)
+    let bindings: [Int: SourceSessionID] = [9: "chosen", 2: "missing"]
+    let engine = SlotAllocationEngine(configuration: .customTaskKeys(bindings, supportedKeyCount: 10))
+    let assigned = engine.allocate(sessions: [task, other])
+    #expect(assigned.assigned.map(\.key) == [9])
+    #expect(assigned.overflowCount == 1)
+    #expect(assigned.slots[2] == nil)
+    let unavailable = engine.allocate(sessions: [other], previous: assigned)
+    #expect(unavailable.assigned.isEmpty)
+    #expect(engine.allocate(sessions: [task], previous: unavailable).slots[9]?.session.id == task.id)
+    let legacy = SlotAllocationEngine(configuration: .customTaskKeys(bindings, supportedKeyCount: 6))
+    #expect(legacy.allocate(sessions: [task, other]).assigned.isEmpty)
+    let empty = SlotAllocationEngine(configuration: .customTaskKeys([:], supportedKeyCount: 10))
+    #expect(empty.allocate(sessions: [task]).assigned.isEmpty)
+}
+
+@Test("Hook policies retain provider partitions and native source-slot bindings")
+func hookAllocationPartitions() {
+    let engine = SlotAllocationEngine(configuration: .physicalKeys(
+        providers: [0: .codex, 3: .claudeCode, 9: .claudeCode], supportedKeyCount: 10
+    ))
+    let native = unifiedSession("native", source: AgentObservationSource.codexMicro.rawValue, sourceSlot: 0)
+    let hook = unifiedSession("hook", provider: .claudeCode, source: AgentObservationSource.nativeHooks.rawValue)
+    for strategy in [HookTaskAllocationStrategy.recent, .priority] {
+        let result = engine.allocate(sessions: [hook, native], hookStrategy: strategy)
+        #expect(result.slots[0]?.session.id == native.id)
+        #expect(result.slots[3]?.session.id == hook.id)
+    }
+}

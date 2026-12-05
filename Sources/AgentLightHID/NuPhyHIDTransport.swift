@@ -63,12 +63,10 @@ public enum AgentWireTransmissionOperation: String, Equatable, Sendable {
     case control
     case metadata
     case diagnosticRequest
-    case v2Hello
-    case v2Snapshot
-    case v2RecoverySnapshot
-    case v2Delta
-    case v2Configuration
-    case v2Control
+    case v3Hello
+    case v3Delta
+    case v3Refresh
+    case v3Query
     case v3Snapshot
     case v3Heartbeat
     case v3Release
@@ -105,7 +103,6 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
     }
 
     public let connectionStates: AsyncStream<NuPhyHIDConnectionState>
-    public let agentKeys: AsyncStream<Int>
     public let enhancedAcknowledgments: AsyncStream<Bool>
     public let batteryStates: AsyncStream<NuPhyBatteryState>
     public let diagnosticEvents: AsyncStream<AgentDiagnosticDecodeEvent>
@@ -116,7 +113,6 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.qiaosu.NuphyMicro.HID")
     private let stateContinuation: AsyncStream<NuPhyHIDConnectionState>.Continuation
-    private let agentKeyContinuation: AsyncStream<Int>.Continuation
     private let enhancedAcknowledgmentContinuation: AsyncStream<Bool>.Continuation
     private let batteryStateContinuation: AsyncStream<NuPhyBatteryState>.Continuation
     private let diagnosticEventContinuation: AsyncStream<AgentDiagnosticDecodeEvent>.Continuation
@@ -127,8 +123,6 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
     private var cancellingSessionID: UUID?
     private var currentDevice: IOHIDDevice?
     private var inputMonitor: HIDInputReportMonitor?
-    private var pressedAgentSlots: Set<Int> = []
-    private var agentKeyDebouncer = BluetoothAgentKeyDebouncer()
     private var chordDecoder = BluetoothAgentKeyChordDecoder()
     private var v3SessionGate = AgentWireV3SessionGate()
     private var pressedAcknowledgment: Bool?
@@ -183,11 +177,6 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
         )
         connectionStates = stream.stream
         stateContinuation = stream.continuation
-        let agentKeyStream = AsyncStream<Int>.makeStream(
-            bufferingPolicy: .bufferingNewest(8)
-        )
-        agentKeys = agentKeyStream.stream
-        agentKeyContinuation = agentKeyStream.continuation
         let acknowledgments = AsyncStream<Bool>.makeStream(
             bufferingPolicy: .bufferingNewest(4)
         )
@@ -218,7 +207,6 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
 
     deinit {
         stateContinuation.finish()
-        agentKeyContinuation.finish()
         enhancedAcknowledgmentContinuation.finish()
         batteryStateContinuation.finish()
         diagnosticEventContinuation.finish()
@@ -413,6 +401,22 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
 
     // MARK: Agent Wire v2
 
+    public func sendAgentWireV3Update(_ packet: LightingPacketV3, previous: LightingPacketV3?,
+                                     revision: UInt16, forceRefresh: Bool, txSequence: UInt32?) throws {
+        let codes = AgentWireV3Encoder.update(packet, previous: previous, revision: revision, forceRefresh: forceRefresh)
+        try sendAgentWire(operation: codes[1] == 123 ? .v3Delta : (codes[1] == 124 ? .v3Refresh : .v3Snapshot),
+                          txSequence: txSequence) { encoder, caps in
+            try encoder.encodeLogicalCodes(codes, capsLockOn: caps, insertFullTransitionSpacers: true)
+        }
+    }
+
+    public func queryPhysicalV3(nonce: UInt8, key: UInt8) throws {
+        try sendAgentWire(operation: .v3Query) { encoder, caps in
+            try encoder.encodeLogicalCodes(AgentWireV3Encoder.envelope(header: 125, payload: [nonce, key]),
+                                           capsLockOn: caps, insertFullTransitionSpacers: true)
+        }
+    }
+
     public func sendAgentWireV3(_ packet: LightingPacketV3, txSequence: UInt32? = nil) throws {
         let operation: AgentWireTransmissionOperation = packet.kind == .snapshot ? .v3Snapshot :
             (packet.kind == .heartbeat ? .v3Heartbeat : .v3Release)
@@ -422,102 +426,25 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
         }
     }
 
-    /// Arms the versioned six-state channel. The enhanced firmware advertises
-    /// support in its diagnostic HELLO before the App calls this method; an
-    /// older firmware therefore remains on the compact BLE compatibility path
-    /// and never receives arbitrary v2 payload logicals.
-    public func sendAgentWireV2Hello(txSequence: UInt32? = nil) throws {
-        try sendAgentWire(operation: .v2Hello, txSequence: txSequence) { encoder, caps in
+    /// Read-only discovery: does not install state or renew a state lease.
+    public func sendAgentWireV3Hello(useOriginalOpcode: Bool = false, txSequence: UInt32? = nil) throws {
+        try sendAgentWire(operation: .v3Hello, txSequence: txSequence) { encoder, caps in
             try encoder.encodeLogicalCodes(
-                AgentWireV2Encoder.encodeHello(), capsLockOn: caps,
+                AgentWireV3Encoder.discoveryHello(useOriginalOpcode: useOriginalOpcode), capsLockOn: caps,
                 insertFullTransitionSpacers: true
             )
         }
     }
 
-    public func sendAgentWireV2Snapshot(
-        _ snapshot: CodexMicroSnapshot,
-        txSequence: UInt32? = nil
-    ) throws {
-        try sendAgentWire(operation: .v2Snapshot, txSequence: txSequence) { encoder, caps in
-            try encoder.encodeLogicalCodes(
-                AgentWireV2Encoder.encodeSnapshot(snapshot), capsLockOn: caps,
-                insertFullTransitionSpacers: true
-            )
-        }
-    }
 
-    public func sendAgentWireV2RecoverySnapshot(
-        _ snapshot: CodexMicroSnapshot,
-        txSequence: UInt32? = nil
-    ) throws {
-        try sendAgentWire(
-            operation: .v2RecoverySnapshot,
-            txSequence: txSequence,
-            forceReacquire: true
-        ) { encoder, caps in
-            try encoder.encodeLogicalCodes(
-                AgentWireV2Encoder.encodeSnapshot(snapshot), capsLockOn: caps,
-                insertFullTransitionSpacers: true
-            )
-        }
-    }
 
-    public func sendAgentWireV2Delta(
-        slot: Int,
-        state: CodexMicroSlotState,
-        txSequence: UInt32? = nil
-    ) throws {
-        try sendAgentWire(operation: .v2Delta, txSequence: txSequence) { encoder, caps in
-            try encoder.encodeLogicalCodes(
-                AgentWireV2Encoder.encodeDelta(slot: slot, state: state), capsLockOn: caps,
-                insertFullTransitionSpacers: true
-            )
-        }
-    }
 
-    public func sendAgentWireV2Configuration(
-        activeKeyCount: Int,
-        features: LightingFeatureFlags,
-        brightnessLevel: UInt8,
-        txSequence: UInt32? = nil
-    ) throws {
-        try sendAgentWire(operation: .v2Configuration, txSequence: txSequence) { encoder, caps in
-            try encoder.encodeLogicalCodes(
-                AgentWireV2Encoder.encodeConfiguration(
-                    activeKeyCount: activeKeyCount,
-                    features: features,
-                    brightnessLevel: brightnessLevel
-                ),
-                capsLockOn: caps,
-                insertFullTransitionSpacers: true
-            )
-        }
-    }
 
-    public func sendAgentWireV2Control(
-        _ control: AgentWireV2FrameKind,
-        txSequence: UInt32? = nil
-    ) throws {
-        let logicals: [UInt8]
-        switch control {
-        case .hello: logicals = AgentWireV2Encoder.encodeHello()
-        case .release: logicals = AgentWireV2Encoder.encodeRelease()
-        case .heartbeat: logicals = AgentWireV2Encoder.encodeHeartbeat()
-        case .snapshot, .delta, .configuration:
-            logicals = []
-        }
-        guard !logicals.isEmpty else {
-            throw AgentWireEncodingError.invalidLogical(control.rawValue)
-        }
-        try sendAgentWire(operation: .v2Control, txSequence: txSequence) { encoder, caps in
-            try encoder.encodeLogicalCodes(
-                logicals,
-                capsLockOn: caps,
-                insertFullTransitionSpacers: true
-            )
-        }
-    }
+
+
+
+
+
 
     public func sendAgentDiagnosticRequest(
         kind: AgentDiagnosticRequestKind,
@@ -648,12 +575,14 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
     ) throws {
         let started = ProcessInfo.processInfo.systemUptime
         let capability = queue.sync { agentWireEncoder.capability }
-        let isV3 = operation == .v3Snapshot || operation == .v3Heartbeat || operation == .v3Release
+        let isV3 = operation == .v3Snapshot || operation == .v3Heartbeat || operation == .v3Release || operation == .v3Delta || operation == .v3Refresh || operation == .v3Query
         let v3Token = queue.sync { v3SessionGate.token }
         var recordedBytes: [UInt8] = []
         var logicalCodes: [UInt8] = []
         var reacquired = false
         do {
+            if (operation == .v3Delta || operation == .v3Refresh || operation == .v3Query),
+               !queue.sync(execute: { v3SessionGate.responsive }) { throw NuPhyHIDError.reportFailed(kIOReturnNotReady) }
             if isV3 && v3Token == nil { throw NuPhyHIDError.reportFailed(kIOReturnNotReady) }
             try AgentLightTransmissionLock().withLock {
             let caps = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
@@ -1120,8 +1049,6 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
     private func clearInputMonitor() {
         inputMonitor?.cancel()
         inputMonitor = nil
-        pressedAgentSlots.removeAll()
-        agentKeyDebouncer = BluetoothAgentKeyDebouncer()
         chordDecoder = BluetoothAgentKeyChordDecoder()
         v3SessionGate.reset()
         pressedAcknowledgment = nil
@@ -1130,8 +1057,9 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
     }
 
     private func handleInputReport(_ bytes: [UInt8]) {
-        let chord = chordDecoder.ingest(report: bytes, at: ProcessInfo.processInfo.systemUptime)
+        let chord = chordDecoder.ingest(report: bytes, at: ProcessInfo.processInfo.systemUptime, supportsFast: v3SessionGate.responsive)
         if chord.consumed {
+            bluetoothHIDLogger.notice("BLE Agent Key chord report: bytes=\(bytes.count), complete=\(chord.event != nil)")
             // Chord preemption is an explicit barrier for any interrupted
             // slow frame; firmware restarts its retained HELLO/receipt intent.
             diagnosticFrameDecoder = AgentDiagnosticFrameDecoder()
@@ -1184,19 +1112,6 @@ public final class NuPhyHIDTransport: @unchecked Sendable {
                 )
             }
         }
-        let current = BluetoothAgentKeyUsage.slots(in: bytes)
-        let inputTimestamp = ProcessInfo.processInfo.systemUptime
-        for slot in current.subtracting(pressedAgentSlots) {
-            if agentKeyDebouncer.shouldAccept(slot: slot, at: inputTimestamp) {
-                bluetoothHIDLogger.info("Bluetooth Agent Key decoded: slot=\(slot)")
-                agentKeyContinuation.yield(slot)
-            } else {
-                bluetoothHIDLogger.info(
-                    "Bluetooth Agent Key duplicate suppressed: slot=\(slot)"
-                )
-            }
-        }
-        pressedAgentSlots = current
         let acknowledgment = BluetoothAgentKeyUsage.acknowledgment(in: bytes)
         if let acknowledgment, acknowledgment != pressedAcknowledgment {
             let revision = bytes.contains(BluetoothAgentKeyUsage.revision5ActiveAcknowledgment)

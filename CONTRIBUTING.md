@@ -1,70 +1,21 @@
-# Contributing
+# Contributing to NuphyMicro
 
-Thanks for helping improve NuphyBar.
+Start with [AGENTS.md](AGENTS.md) and the [documentation index](docs/README.md).
+The [development standard](docs/DEVELOPMENT_STANDARD.zh-CN.md) is the single source
+for architecture constraints, commands, required tests, hardware checks and release gates.
+Use the protocol document for the negotiated transport/version, rather than an old migration plan.
 
-The normative engineering and review requirements are documented in
-[`docs/DEVELOPMENT_STANDARD.zh-CN.md`](docs/DEVELOPMENT_STANDARD.zh-CN.md).
-Protocol work must also follow
-[`docs/AGENT_WIRE_PROTOCOL.zh-CN.md`](docs/AGENT_WIRE_PROTOCOL.zh-CN.md).
-Observability and fault attribution must follow
-[`docs/OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md`](docs/OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md).
+Describe the behavior being changed, exact keyboard model/layout and transport when relevant.
+Keep host and firmware semantics, failure recovery, tests and documentation in the same change.
+Preserve existing unrelated work. A successful build does not establish hardware support;
+record candidates and measurements separately in the [verification record](docs/VERIFICATION.zh-CN.md).
 
-## Before changing code
+Building firmware does not authorize flashing it. New model ports require a dedicated
+implementation, recovery baseline and physical verification; Air60 images are not interchangeable
+with other Air/Halo models. The [firmware collaboration guide](docs/AI_FIRMWARE_GUIDE.en.md)
+explains how to scope that work.
 
-1. Open an issue describing the exact NuPhy model, layout, connection mode, and firmware track (QMK or NuPhy IO).
-2. Never assume that two Air/Halo sizes share LED indices or a flashable binary.
-3. Keep Mac-to-keyboard traffic state-based. Animation belongs in firmware; do not stream frames over BLE or accelerate the stock RF polling loop.
-
-## App checks
-
-```bash
-swift test
-swift build -c release
-bash -n script/*.sh firmware/air60-v2/*.sh firmware/air60-v2-enhanced/*.sh
-```
-
-## Air60 V2 firmware checks
-
-```bash
-./firmware/air60-v2/test.sh
-./firmware/air60-v2/build.sh /path/to/official-v2.1.5.bin
-```
-
-The Release firmware must reproduce SHA-256 `c573c7939a53994b50f29313744f27f9af30b90cd064f13fc019f87710b89ac0` with the documented GCC 8.5.0 toolchain.
-
-## Air60 V2 enhanced firmware checks
-
-```bash
-./firmware/air60-v2-enhanced/test.sh
-./firmware/air60-v2-enhanced/build.sh
-shasum -a 256 \
-  firmware/air60-v2-enhanced/build/NuphyBar-Air60-V2-enhanced.bin
-```
-
-Changes to HID usages, protocol markers, polling, leases, long-press input, or
-fail-open behavior require the physical matrix in the development standard.
-A successful build is not evidence of physical verification.
-
-## Protocol and documentation changes
-
-- Keep host and firmware constants, valid ranges, and recovery behavior in sync.
-- Prove that new wire markers do not collide with every value produced by old encodings.
-- Update protocol docs, user-facing README text, tests, and firmware hashes in the same change.
-- State whether a result is unit-tested, build-verified, or physically verified.
-
-## New keyboard ports
-
-A port is not “supported” until it has:
-
-- an exact model and layout;
-- an official source/recovery baseline with hashes;
-- model-specific LED indices or audited function signatures;
-- tests for state decoding and effects;
-- a dedicated output filename that includes the model;
-- staged physical verification of typing, Caps Lock, every state, reconnect, sleep, and recovery.
-
-Do not include user VIA backups, full-flash dumps, old experiments, official recovery binaries, or local Agent configuration in a pull request.
-
-## Licensing
-
-App changes are MIT. Firmware changes derived from QMK/NuPhy must remain GPL-2.0-or-later and retain relevant copyright notices. Third-party logos must include a primary source and must not be presented as project-owned artwork.
+App code and ordinary documentation are MIT. QMK/NuPhy-derived firmware remains
+GPL-2.0-or-later. Preserve source notices and third-party artwork attribution.
+Do not include generated binaries, recovery images, VIA backups, device dumps or private
+Agent configuration/logs in a pull request.

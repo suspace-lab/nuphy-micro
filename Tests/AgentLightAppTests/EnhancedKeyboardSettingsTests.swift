@@ -121,12 +121,6 @@ func codexMicroEmptyRemappingWindowPolicy() throws {
     ))
 }
 
-@Test("a committed v2 snapshot also proves its configuration")
-func v2SnapshotReceiptSubsumesConfiguration() {
-    #expect(agentWireV2CommitReceiptSubsumesConfiguration(6))
-    #expect(!agentWireV2CommitReceiptSubsumesConfiguration(8))
-}
-
 @Test("a newer Bluetooth update invalidates a snapshot waiting behind configuration")
 func bluetoothUpdateRevisionInvalidatesStaleSnapshot() {
     var revisions = BluetoothEnhancedUpdateRevisions()

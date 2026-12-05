@@ -1,8 +1,8 @@
-# NuphyBar 开发规范
+# NuphyMicro 开发规范
 
-本文是 NuphyBar App、Agent 接入、HID 传输和键盘固件改动的统一开发规范。
+本文是 NuphyMicro App、Agent 接入、HID 传输和键盘固件改动的统一开发规范。
 协议细节见 [`AGENT_WIRE_PROTOCOL.zh-CN.md`](AGENT_WIRE_PROTOCOL.zh-CN.md)，实机问题与诊断方法见
-[`AIR60_V2_AGENT_LIGHT_ENGINEERING_NOTES.zh-CN.md`](AIR60_V2_AGENT_LIGHT_ENGINEERING_NOTES.zh-CN.md)。
+[`AIR60_V2_AGENT_LIGHT_ENGINEERING_NOTES.zh-CN.md`](archive/AIR60_V2_AGENT_LIGHT_ENGINEERING_NOTES.zh-CN.md)。
 可观测性、诊断回传和自动归因必须遵守
 [`OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md`](OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md)。
 
@@ -32,10 +32,10 @@
 ### 2.1 单一权威状态
 
 - Agent 生命周期文件是普通 Agent 聚合状态的持久权威；macOS 通知只负责唤醒。
-- Codex Micro snapshot 是六槽/selected 状态的权威；App 可以裁剪产品可见范围，但不能凭 UI 状态反推设备状态。
+- Codex Micro snapshot 是该来源的六槽/selected 权威；每个 Provider 的来源选择由聚合器决定，物理十键布局独立映射，不能凭 UI 反推设备状态。
 - Codex Micro 重建映射时的 live 六槽全空窗口不是 release；在已有 assigned snapshot 时必须保留上一份状态。部分 `unassigned` 与 source 的 `nil` 断开仍是权威清除边界。
-- USB enhanced 路径以协商版本下已接受的 Lighting Protocol v2/v3 snapshot 为权威；v3 的物理十键与 sparse managed mask 定义见 [`LIGHTING_PROTOCOL_V3.zh-CN.md`](LIGHTING_PROTOCOL_V3.zh-CN.md)。
-- Bluetooth enhanced 的 v2 路径以固件已原子提交的 metadata + snapshot 为权威；协商后的 v3 以完整物理十键 packet（含 managedMask、generation、features）的原子提交为权威，见 [BLE v3](BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md)。
+- USB enhanced 路径仅以协商后已接受的 Lighting Protocol v3 snapshot 为权威；v3 的物理十键与 sparse managed mask 定义见 [`LIGHTING_PROTOCOL_V3.zh-CN.md`](LIGHTING_PROTOCOL_V3.zh-CN.md)。
+- Bluetooth enhanced 仅运行 V3；协商后的 v3 以完整物理十键 packet（含 managedMask、generation、features）的原子提交为权威，见 [BLE v3](BLE_TEN_KEY_IMPLEMENTATION.zh-CN.md) 和 [响应性修订](BLE_RESPONSIVE_V3.zh-CN.md)。bit 3 profile 区分绑定 generation 与状态 revision，增量提交后仍以完整 canonical packet 为权威。
 - 输入接管必须直接读取已提交的协议状态，禁止读取 RGB 渲染缓存、UI 展示值或 legacy 状态的副作用。
 
 任何新增缓存必须说明：写入者、失效条件、重连后的初值以及与权威状态不一致时的处理方式。
@@ -73,7 +73,7 @@ error / requires-input > working > complete > idle / unassigned
 - 与 Caps Lock、legacy protocol 和普通键盘 usage 的关系；
 - FULL、SAFE、USB 三条路径是否都需要支持。
 
-不得因为某个 byte 尚未使用就直接占用。编码分配前必须枚举旧编码可生成的完整值域，确认新 marker 不与旧格式相撞。兼容格式应增加“旧包仍按旧语义解码”的回归测试。
+不得因为某个 byte 尚未使用就直接占用。编码分配前必须枚举旧编码可生成的完整值域，确认新 marker 不与旧格式相撞。V2/legacy 已退役，应覆盖旧包不能提交、续租或改变 V3 所有权的回归测试。
 
 ### 3.2 原子性与恢复
 
@@ -81,9 +81,9 @@ error / requires-input > working > complete > idle / unassigned
 - snapshot CRC、fragment 顺序或超时失败时，必须保留上一份 active state。
 - metadata 不完整时不得开始输入接管；初始化和 release 后 `active_key_count` 必须为 0。
 - App 崩溃、断连或 state TTL 到期后必须 fail-open，恢复普通输入和原厂灯效。
-- 日常变化优先 delta；启动、重连、终态清除和周期校正必须使用 authoritative snapshot。
+- 已协商能力下日常变化优先 delta；初始化、绑定变化与丢包恢复必须发送相应版本的完整快照/校正。终态清除也必须可靠收敛，不能只依赖一次未确认增量。
 - heartbeat 只负责续租，不能代替 snapshot；LONG WAKE 只负责恢复接收窗口，不能续租 Agent state。
-- snapshot receipt 的 digest 覆盖完整配置与六槽状态；接受匹配 snapshot proof 后必须清理它所证明的旧 configuration proof，避免陈旧 proof 超时制造假 recovery。
+- 启动、重连、恢复失败仅发现 V3；未协商前零接管，不发送 V2 配置/快照/heartbeat。
 
 ### 3.3 BLE/HID 约束
 
@@ -106,7 +106,7 @@ error / requires-input > working > complete > idle / unassigned
 - 协议编码、状态映射、恢复策略应尽量实现为纯值类型，并放在 Core/HID 层接受单元测试。
 - UI 只调用明确的模型方法更新配置；持久化键名、默认值和合法范围必须集中定义。
 - 所有存储值在读取时必须 clamp/validate，不能信任旧版本 UserDefaults。
-- 连接状态变化必须清理对应 transport 的缓存、ACK pending 状态和 heartbeat task。
+- 连接身份变化必须清理旧 transport 证明与缓存；同设备 responsive v3 软恢复按协议保留有效绑定，不能一律清空。
 - 异步发送失败后必须保留可恢复状态；一次临时 HID 错误不得永久停止 supervisor。
 - 日志只能记录诊断所需的型号、generation、slot、状态码和协议结果；不得记录提示词、回复、普通按键或敏感配置。
 - 新增用户可见字符串必须同时覆盖简体中文和英文，并通过语言覆盖测试。
@@ -116,8 +116,9 @@ error / requires-input > working > complete > idle / unassigned
 - QMK/NuPhy 派生源文件保留 `GPL-2.0-or-later` 标识；App 和普通项目文档按 MIT。
 - 型号、布局、matrix 坐标、LED index、descriptor 和厂商状态结构都视为型号专属数据，禁止跨型号猜测复用。
 - 输入接管应在 `pre_process_record_user` 阶段完成；长按阈值前不得发送普通 key-down。
+- 普通键或修饰键按住时不得注入 BLE ACK、电量、诊断或 Agent 合成 key-down；普通键按下前撤销当前合成 usage，松开后从完整帧重发保留的 HELLO/receipt。6KRO 与 NKRO 均须遵守，不能只保留普通 usage 就认为系统连发不受干扰。
 - Agent Key 属于交互输入，必须抢占 BLE telemetry/receipt/diagnostic 队列；被中断的控制帧意图必须恢复，不能用降低延迟换取协议证明丢失。
-- App 必须抑制同槽 400 ms 内不可能来自第二次 500 ms 长按的重复 rising edge，并在输入 monitor 重建时清空去重状态。
+- 只接受 V3 的 boot/generation/sequence 事件，软恢复保留序号水位；旧单 usage 不能作为输入授权。
 - 输入状态机至少包含 IDLE、PENDING、SELECTED、PASSTHROUGH，并覆盖断连、租约失效、第二键按下和提前松开。
 - 新协议接管期间，legacy 状态不得触发新状态机的 cleanup；每个 timeout/release/fail-open 分支必须按 ownership 审计。
 - RGB renderer 只消费状态，不能成为输入接管的 authority。
@@ -128,7 +129,7 @@ error / requires-input > working > complete > idle / unassigned
 
 | 变更级别 | 典型范围 | 最低要求 |
 | --- | --- | --- |
-| A：文档/纯 UI | 文案、无行为布局 | 相关测试；确认中英文与截图/说明一致 |
+| A：文档/纯 UI | 文案、无行为布局 | 文档检查链接、命令、差异与中英文一致性；UI 改动再运行相关检查 |
 | B：Core/App 状态 | 聚合、配置、任务策略 | `swift test`、`swift build -c release` |
 | C：HID/协议 | report、usage、时序、恢复 | B + 编解码/失败恢复测试 + `git diff --check` |
 | D：固件行为 | 解码、RGB、输入、lease | C + 固件纯函数测试 + 完整固件构建 |
@@ -159,8 +160,10 @@ swift build -c release
 涉及打包时再运行：
 
 ```bash
-./script/package_release.sh
+./script/build_app.sh "$PWD/dist/NuphyMicro.app"
 ```
+
+分发 DMG 时再运行 `./script/package_release.sh`；它调用 `build_app.sh`，不等同于正式签名或公证。
 
 ### 7.2 Air60 V2 stable 二进制补丁路线
 
@@ -176,8 +179,10 @@ swift build -c release
 ```bash
 ./firmware/air60-v2-enhanced/test.sh
 ./firmware/air60-v2-enhanced/build.sh
+NUPHYBAR_DIAGNOSTICS=no ./firmware/air60-v2-enhanced/build.sh \
+  firmware/upstream/qmk_firmware /tmp/NuphyMicro-Air60-V2-enhanced-no-diagnostics.bin
 shasum -a 256 \
-  firmware/air60-v2-enhanced/build/NuphyBar-Air60-V2-enhanced.bin
+  firmware/air60-v2-enhanced/build/NuphyMicro-Air60-V2-enhanced.bin
 ```
 
 涉及脚本时还应运行：
@@ -209,29 +214,12 @@ bash -n script/*.sh firmware/air60-v2/*.sh firmware/air60-v2-enhanced/*.sh
 
 - README 只描述用户当前能得到的行为，并明确区分 Release、candidate、experimental 和 unsupported。
 - 协议常量、usage、TTL、轮询间隔、长按时间、产品范围变化时，必须搜索并同步全部文档。
-- 工程记录中的固件哈希只对应一次具体构建；源码改变后必须重新构建和更新哈希。
+- 当前候选哈希与测试结果集中在 `VERIFICATION.zh-CN.md`；源码改变后重建并更新当前记录，历史实测哈希保持原值。
 - 构建产物文件名必须包含准确型号和轨道，不允许不同型号共享模糊名称。
 - 不提交官方恢复固件、用户 VIA 备份、full-flash dump、私有 Agent 配置、系统日志或临时探针输出。
 - 新增文件后必须确认被测试 target、构建脚本或文档入口实际引用，避免“仓库里存在但从未编译”。
 
-## 10. Review checklist
-
-提交前由作者逐项确认：
-
-- [ ] 变更的 source of truth 与 ownership 已说明；
-- [ ] legacy path 不会清理、覆盖或续租新协议状态；
-- [ ] 输入接管在失败时 fail-open，未获完整 metadata 时 fail-closed；
-- [ ] Caps Lock、普通 usage、未接管按键不受影响；
-- [ ] 丢包、重复、乱序、半包、超时和重连有定义或测试；
-- [ ] timer/supervisor 不会被高频状态更新饿死；
-- [ ] App 与固件对同一字段的范围、marker 和时序完全一致；
-- [ ] 新状态、错误原因和 render 分支具有结构化、可关联的诊断证据；
-- [ ] 用户可见中英文、协议文档、README 和哈希已同步；
-- [ ] 已执行对应变更级别的命令并记录结果；
-- [ ] 没有把“构建通过”写成“实机通过”；
-- [ ] 没有加入生成物、设备转储、敏感配置或无关修改。
-
-## 11. 提交与发布要求
+## 10. 提交与发布要求
 
 - 一个提交应表达一个可验证的行为目标；协议两端和对应测试应放在同一提交，避免中间提交互不兼容。
 - commit message 使用 `feat:`、`fix:`、`refactor:`、`test:`、`docs:`、`build:` 等明确前缀。

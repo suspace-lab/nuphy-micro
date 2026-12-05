@@ -27,17 +27,19 @@ public struct EnhancedLightingCapability: Equatable, Sendable {
     public let protocolVersion: UInt8
     public let packetByteCount: Int
     public let keyCount: Int
+    public let physicalDiagnostics: Bool
 
-    public init(protocolVersion: UInt8, packetByteCount: Int, keyCount: Int) {
+    public init(protocolVersion: UInt8, packetByteCount: Int, keyCount: Int, physicalDiagnostics: Bool = false) {
         self.protocolVersion = protocolVersion
         self.packetByteCount = packetByteCount
         self.keyCount = keyCount
+        self.physicalDiagnostics = physicalDiagnostics
     }
 
-    public static let legacyV2 = Self(
-        protocolVersion: LightingPacketV2.version,
-        packetByteCount: LightingPacketV2.byteCount,
-        keyCount: CodexMicroSnapshot.slotCount
+    public static let v3 = Self(
+        protocolVersion: LightingPacketV3.version,
+        packetByteCount: LightingPacketV3.byteCount,
+        keyCount: PhysicalAgentKeySnapshot.keyCount
     )
 }
 
@@ -71,7 +73,7 @@ public struct EnhancedDiagnosticRequest: Equatable, Sendable {
 }
 
 /// VIA's Raw HID endpoint owns 32-byte reports. Nuphy Micro uses a dedicated VIA
-/// custom value and embeds a 16-byte v2 or negotiated 20-byte v3 packet.
+/// custom value and embeds a 20-byte v3 packet.
 public enum EnhancedHIDFrameCodec {
     public static let reportSize = 32
     public static let viaSetValue: UInt8 = 0x07
@@ -88,15 +90,6 @@ public enum EnhancedHIDFrameCodec {
         report[0] = viaGetValue
         report[1] = customChannel
         report[2] = capabilityValue
-        return report
-    }
-
-    public static func lighting(_ packet: LightingPacketV2) -> [UInt8] {
-        var report = Array(repeating: UInt8(0), count: reportSize)
-        report[0] = viaSetValue
-        report[1] = customChannel
-        report[2] = lightingValue
-        report.replaceSubrange(3..<(3 + LightingPacketV2.byteCount), with: packet.encode())
         return report
     }
 
@@ -133,8 +126,8 @@ public enum EnhancedHIDFrameCodec {
            report[2] == capabilityValue,
            report[3] == UInt8(ascii: "N"),
            report[4] == UInt8(ascii: "B"),
-           report[5] == LightingPacketV2.version,
-           report[6] == LightingPacketV2.byteCount {
+           report[5] == LightingPacketV3.version,
+           report[6] == LightingPacketV3.byteCount {
             let diagnostics: AgentDiagnosticHello?
             if report[15] == 0x44 {
                 let payload = [report[8], report[13], report[14], UInt8(0)] +
@@ -153,35 +146,15 @@ public enum EnhancedHIDFrameCodec {
                 lighting = .init(
                     protocolVersion: report[18],
                     packetByteCount: Int(report[19]),
-                    keyCount: Int(report[20])
+                    keyCount: Int(report[20]), physicalDiagnostics: report[21] == 1
                 )
             } else {
-                lighting = .legacyV2
+                return nil
             }
             return .capability(
                 diagnostics: diagnostics,
                 previousBLESessionSummary: report[15] == 0x44 ? report[16] : nil,
                 lighting: lighting
-            )
-        }
-        if report[0] == viaSetValue,
-           report[1] == customChannel,
-           report[2] == lightingValue,
-           let packet = try? LightingPacketV2.decode(Array(report[3..<19])),
-           packet.kind == .acknowledgment {
-            let battery: NuPhyBatteryState?
-            if report[21] == 0x42, report[19] <= 100, report[20] <= 1 {
-                battery = NuPhyBatteryState(
-                    percent: Int(report[19]),
-                    isCharging: report[20] == 1
-                )
-            } else {
-                battery = nil
-            }
-            return .acknowledgment(
-                generation: packet.generation,
-                protocolVersion: LightingPacketV2.version,
-                battery: battery
             )
         }
         if report[0] == viaSetValue,
@@ -204,13 +177,10 @@ public enum EnhancedHIDFrameCodec {
                 battery: battery
             )
         }
-        let agentKeyLimit: UInt8 = report[1] == LightingPacketV3.version
-            ? UInt8(PhysicalAgentKeySnapshot.keyCount)
-            : UInt8(CodexMicroSnapshot.slotCount)
         if report[0] == eventMagic,
-           report[1] == LightingPacketV2.version || report[1] == LightingPacketV3.version,
+           report[1] == LightingPacketV3.version,
            report[2] == 1,
-           report[3] < agentKeyLimit,
+           report[3] < PhysicalAgentKeySnapshot.keyCount,
            report[31] == LightingPacketV2.checksum(report.prefix(31)) {
             let generation = UInt32(report[4])
                 | UInt32(report[5]) << 8
@@ -226,6 +196,8 @@ public enum EnhancedHIDFrameCodec {
             do {
                 let frame: AgentDiagnosticFrame
                 switch request.kind {
+                case .physicalCapture:
+                    frame = try .init(type: .physicalProof, nonce: request.nonce, payload: Array(report[3..<31]))
                 case .begin, .capture:
                     frame = try .init(
                         type: .stateProof, nonce: request.nonce,
@@ -313,11 +285,6 @@ public final class EnhancedNuPhyHIDTransport: @unchecked Sendable {
         }
     }
 
-    public func send(_ packet: LightingPacketV2) throws {
-        let report = EnhancedHIDFrameCodec.lighting(packet)
-        try queue.sync { try sendReportOnQueue(report) }
-    }
-
     public func send(_ packet: LightingPacketV3) throws {
         let report = EnhancedHIDFrameCodec.lighting(packet)
         try queue.sync { try sendReportOnQueue(report) }
@@ -331,7 +298,7 @@ public final class EnhancedNuPhyHIDTransport: @unchecked Sendable {
         let request = try EnhancedDiagnosticRequest(kind: kind, option: option, nonce: nonce)
         try queue.sync {
             pendingDiagnosticRequest = switch request.kind {
-            case .begin, .capture, .stateProof, .counters: request
+            case .begin, .capture, .stateProof, .counters, .physicalCapture: request
             case .end, .retainExpiredEvent, .rendererWrongColor: nil
             }
             do {

@@ -30,6 +30,7 @@ final class NativeHookSocketServer: @unchecked Sendable {
         label: "com.qiaosu.NuphyMicro.native-hooks.clients",
         attributes: .concurrent
     )
+    private var ownershipDescriptor: Int32 = -1
     private var descriptor: Int32 = -1
     private var running = false
 
@@ -37,6 +38,9 @@ final class NativeHookSocketServer: @unchecked Sendable {
     deinit { stop() }
 
     func start() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !running else { return }
         let directory = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: directory,
@@ -46,6 +50,16 @@ final class NativeHookSocketServer: @unchecked Sendable {
         try? FileManager.default.setAttributes(
             [.posixPermissions: 0o700], ofItemAtPath: directory.path
         )
+        let ownership = Darwin.open(socketPath + ".lock", O_CREAT | O_RDWR, 0o600)
+        guard ownership >= 0 else { throw systemError("ownership open") }
+        guard flock(ownership, LOCK_EX | LOCK_NB) == 0 else {
+            Darwin.close(ownership)
+            throw NativeHookSocketError.systemCall("ownership", "Another listener owns this socket")
+        }
+        var installed = false
+        defer {
+            if !installed { _ = flock(ownership, LOCK_UN); Darwin.close(ownership) }
+        }
         _ = Darwin.unlink(socketPath)
 
         let pathBytes = Array(socketPath.utf8CString)
@@ -74,25 +88,30 @@ final class NativeHookSocketServer: @unchecked Sendable {
         guard Darwin.listen(listener, 32) == 0 else {
             let error = systemError("listen")
             Darwin.close(listener)
+            _ = Darwin.unlink(socketPath)
             throw error
         }
         _ = Darwin.chmod(socketPath, S_IRUSR | S_IWUSR)
-        lock.withLock { descriptor = listener; running = true }
+        descriptor = listener
+        ownershipDescriptor = ownership
+        installed = true
+        running = true
         queue.async { [weak self] in self?.acceptLoop() }
     }
 
     func stop() {
-        let listener = lock.withLock { () -> Int32 in
+        lock.withLock {
+            guard descriptor >= 0 else { return }
             running = false
-            let value = descriptor
+            Darwin.shutdown(descriptor, SHUT_RDWR)
+            Darwin.close(descriptor)
             descriptor = -1
-            return value
+            // Only the successfully bound owner may remove this path.
+            _ = Darwin.unlink(socketPath)
+            _ = flock(ownershipDescriptor, LOCK_UN)
+            Darwin.close(ownershipDescriptor)
+            ownershipDescriptor = -1
         }
-        if listener >= 0 {
-            Darwin.shutdown(listener, SHUT_RDWR)
-            Darwin.close(listener)
-        }
-        _ = Darwin.unlink(socketPath)
     }
 
     private func acceptLoop() {
@@ -133,14 +152,21 @@ final class NativeHookSocketServer: @unchecked Sendable {
 actor NativeHookMonitor: MonitorSourceDriver {
     nonisolated let id = AgentObservationSource.nativeHooks.rawValue
     nonisolated let observationSnapshots: AsyncStream<[UnifiedTaskObservation]>
+    nonisolated let triggerSnapshots: AsyncStream<[NativeHookTriggerRecord]>
+    static let triggerHistoryLimit = 100
     let socketPath: String
 
     private let server: NativeHookSocketServer
     private let continuation: AsyncStream<[UnifiedTaskObservation]>.Continuation
     private var observations: [String: UnifiedTaskObservation] = [:]
+    private let triggerContinuation: AsyncStream<[NativeHookTriggerRecord]>.Continuation
+    private var triggerHistory: [NativeHookTriggerRecord] = []
+    private var titleStore: CodexHookTitleStore
+    private var titleRefreshTask: Task<Void, Never>?
     private(set) var available = false
 
-    init(socketPath: String = NuphyMicroPaths.nativeHookSocketPath) {
+    init(socketPath: String = NuphyMicroPaths.nativeHookSocketPath, titleStore: CodexHookTitleStore = .init()) {
+        self.titleStore = titleStore
         self.socketPath = socketPath
         server = NativeHookSocketServer(socketPath: socketPath)
         let stream = AsyncStream<[UnifiedTaskObservation]>.makeStream(
@@ -148,6 +174,10 @@ actor NativeHookMonitor: MonitorSourceDriver {
         )
         observationSnapshots = stream.stream
         continuation = stream.continuation
+        let triggers = AsyncStream<[NativeHookTriggerRecord]>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        triggerSnapshots = triggers.stream
+        triggerContinuation = triggers.continuation
+        triggerContinuation.yield([])
         server.onEvent = { [weak self] event in
             Task { await self?.ingest(event) }
         }
@@ -158,6 +188,12 @@ actor NativeHookMonitor: MonitorSourceDriver {
         do {
             try server.start()
             available = true
+            titleRefreshTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    await self?.refreshTitles()
+                }
+            }
             nativeHookLogger.info("[native-hook] source available")
         } catch {
             available = false
@@ -166,17 +202,27 @@ actor NativeHookMonitor: MonitorSourceDriver {
     }
 
     func stop() async {
+        titleRefreshTask?.cancel()
+        titleRefreshTask = nil
         server.stop()
         available = false
     }
 
     func ingest(_ event: NativeHookEvent) {
-        let observation = event.provider == .codex
+        var observation = event.provider == .codex
             ? NativeCodexAdapter.adapt(event)
             : NativeClaudeAdapter.adapt(event)
+        let title = (event.provider == .codex ? titleStore.titles()[event.sessionID] : nil) ?? observation?.title
+        if let title { observation = observation?.withHookTitle(title) }
+        triggerHistory.insert(NativeHookTriggerRecord(event: event, mappedState: observation?.status, title: title), at: 0)
+        if triggerHistory.count > Self.triggerHistoryLimit {
+            triggerHistory.removeLast(triggerHistory.count - Self.triggerHistoryLimit)
+        }
+        triggerContinuation.yield(triggerHistory)
         guard let observation else { return }
         let key = "\(observation.provider.rawValue):\(observation.sessionID)"
-        observations[key] = observation
+        observations[key] = event.eventName == "SessionStart"
+            ? observation : observation.retainingFocus(from: observations[key])
         continuation.yield(Array(observations.values))
         if ProcessInfo.processInfo.environment["NUPHY_MICRO_AGENT_DEBUG"] == "1" {
             nativeHookLogger.debug(
@@ -185,8 +231,59 @@ actor NativeHookMonitor: MonitorSourceDriver {
         }
     }
 
+    func currentTriggers() -> [NativeHookTriggerRecord] { triggerHistory }
+
+    func refreshTitles() {
+        let titles = titleStore.titles()
+        var observationsChanged = false
+        for (key, observation) in observations where observation.provider == .codex {
+            if let title = titles[observation.sessionID], title != observation.title {
+                observations[key] = observation.withHookTitle(title)
+                observationsChanged = true
+            }
+        }
+        var historyChanged = false
+        for index in triggerHistory.indices where triggerHistory[index].provider == .codex {
+            if let title = titles[triggerHistory[index].sessionID], title != triggerHistory[index].title {
+                triggerHistory[index].title = title
+                historyChanged = true
+            }
+        }
+        if observationsChanged { continuation.yield(Array(observations.values)) }
+        if historyChanged { triggerContinuation.yield(triggerHistory) }
+    }
+
+    func clearTriggerHistory() {
+        triggerHistory.removeAll()
+        triggerContinuation.yield([])
+    }
+
     func currentObservations() -> [UnifiedTaskObservation] {
         Array(observations.values)
+    }
+}
+
+private extension UnifiedTaskObservation {
+    func retainingFocus(from previous: Self?) -> Self {
+        guard let previous, metadata["host_bundle_id"] == nil,
+              AgentTaskDestination(metadata: previous.metadata) != nil else { return self }
+        var retained = metadata
+        // Carry only local identity hints within the same in-memory session.
+        // A new host is never combined with an old terminal TTY.
+        for key in ["host_bundle_id", "terminal_tty"] where retained[key] == nil {
+            retained[key] = previous.metadata[key]
+        }
+        return Self(source: source, channel: channel, provider: provider, sessionID: sessionID,
+                    taskID: taskID, status: status, title: title, cwd: cwd, timestamp: timestamp,
+                    confidence: confidence, reason: reason, unread: unread, sourceSlot: sourceSlot,
+                    supportsSelection: supportsSelection, metadata: retained)
+    }
+
+    func withHookTitle(_ title: String) -> Self {
+        Self(source: source, channel: channel, provider: provider, sessionID: sessionID,
+             taskID: taskID, status: status, title: title, cwd: cwd, timestamp: timestamp,
+             confidence: confidence, reason: reason, unread: unread, sourceSlot: sourceSlot,
+             supportsSelection: supportsSelection, metadata: metadata)
     }
 }
 

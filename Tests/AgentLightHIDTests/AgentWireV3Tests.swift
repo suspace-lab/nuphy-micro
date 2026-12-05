@@ -46,6 +46,10 @@ func bleV3Capability() throws {
     #expect(!old.supportsAgentWireV3)
     var gate = AgentWireV3SessionGate()
     #expect(gate.token == nil)
+    let v2Only = try AgentDiagnosticHello(frame: AgentDiagnosticFrame(type: .hello, nonce: 0,
+        payload: [1, 2, 0, 2, 0, 0, 0, 0, 1]))
+    gate.observe(v2Only)
+    #expect(gate.token == nil && !gate.responsive)
     let new = try AgentDiagnosticHello(frame: AgentDiagnosticFrame(type: .hello, nonce: 0,
         payload: [1, 2, 0, 2, 0, 0, 0, 0, 5]))
     gate.observe(new)
@@ -55,7 +59,7 @@ func bleV3Capability() throws {
     #expect(!gate.allows(token) && gate.token == nil)
     gate.observe(new)
     #expect(!gate.allows(token))
-    gate.observe(old)
+    gate.observe(v2Only)
     #expect(gate.token == nil)
     gate.observe(new)
     let current = try #require(gate.token)
@@ -133,4 +137,17 @@ func bleV3ChordFailures() throws {
         #expect(result.event == nil)
         _ = decoder.ingest(report: [], at: Double(index) * 0.055 + 0.04)
     }
+}
+
+@Test("V3 discovery reaches earlier V3 firmware without accepting V2-only capabilities")
+func originalV3Discovery() throws {
+    #expect(AgentWireV3Encoder.discoveryHello(useOriginalOpcode: false) == [126, 112])
+    #expect(AgentWireV3Encoder.discoveryHello(useOriginalOpcode: true) == AgentWireV2Encoder.encodeHello())
+    // The older discovery response must still advertise V3; no six-key state
+    // can be sent merely because its HELLO opcode was understood.
+    var gate = AgentWireV3SessionGate()
+    let v2Only = try AgentDiagnosticHello(frame: AgentDiagnosticFrame(type: .hello, nonce: 0,
+        payload: [1, 2, 0, 2, 0, 0, 0, 0, 2]))
+    gate.observe(v2Only)
+    #expect(gate.token == nil)
 }

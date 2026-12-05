@@ -1,12 +1,16 @@
 # Air60 V2 Agent Light 实机开发与排障记录
 
+> 历史记录：NuphyBar 2026-08 的实验与实机证据。文中“当前”、常量、路径和 UI 均指记录当时，
+> 不代表 NuphyMicro 当前工作树，也不能作为十键 v3 已实机验证的依据。
+> 当前入口见 [文档索引](../README.md)，验证范围见 [验证记录](../VERIFICATION.zh-CN.md)。
+
 本文记录 NuPhy Air60 V2 ANSI 的 Agent Light / Agent Wire 从低延迟传输、灯效接管到数字键长按切换的实机开发经验。目标不是复述协议格式，而是保留本轮真正踩过的坑、有效的诊断方法和以后改动时必须守住的行为。
 
-协议本身见 [`AGENT_WIRE_PROTOCOL.zh-CN.md`](AGENT_WIRE_PROTOCOL.zh-CN.md)，构建和刷写说明见 [`../firmware/air60-v2-enhanced/README.md`](../firmware/air60-v2-enhanced/README.md)。
+协议本身见 [`AGENT_WIRE_PROTOCOL.zh-CN.md`](../AGENT_WIRE_PROTOCOL.zh-CN.md)，构建和刷写说明见 [`../firmware/air60-v2-enhanced/README.md`](../../firmware/air60-v2-enhanced/README.md)。
 所有新改动的强制开发、验证与 review 门槛见
-[`DEVELOPMENT_STANDARD.zh-CN.md`](DEVELOPMENT_STANDARD.zh-CN.md)；本文保留历史证据和故障模式，不替代该规范。
+[`DEVELOPMENT_STANDARD.zh-CN.md`](../DEVELOPMENT_STANDARD.zh-CN.md)；本文保留历史证据和故障模式，不替代该规范。
 端到端状态证明、逐槽 render proof 和自动归因方案见
-[`OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md`](OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md)。
+[`OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md`](../OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md)。
 
 ## 1. 当前经过实机验证的行为
 
@@ -230,7 +234,7 @@ auto-dim 0% 把受控键伪装成掉状态。USB 在存在可见任务时也保�
 时才允许真实 0。这两个 transport 的入口刻意不同，修改时必须执行亮度/接管实机矩阵。
 
 本章涉及的脆弱约束已经集中到
-[`ENHANCED_V2_REGRESSION_GUARDS.zh-CN.md`](ENHANCED_V2_REGRESSION_GUARDS.zh-CN.md)，
+[`ENHANCED_V2_REGRESSION_GUARDS.zh-CN.md`](../ENHANCED_V2_REGRESSION_GUARDS.zh-CN.md)，
 后续重构必须逐项验证。
 
 ### 3.11 优化传输时不能丢掉右侧 New File Bar 的语义
@@ -407,7 +411,7 @@ App 测试至少覆盖：
 ## 7. 修改代码时的审查规则
 
 本节是本轮排障形成的专项搜索提示；完整合入门槛以
-[`DEVELOPMENT_STANDARD.zh-CN.md`](DEVELOPMENT_STANDARD.zh-CN.md) 为准。
+[`DEVELOPMENT_STANDARD.zh-CN.md`](../DEVELOPMENT_STANDARD.zh-CN.md) 为准。
 
 涉及新协议或输入接管的改动，代码审查必须搜索以下全部位置，而不是只看主路径：
 
@@ -457,7 +461,7 @@ Air75 V2 暂缓。未来移植时只能复用协议和方法，不能复用 Air6
 
 ## 10. 2026-08-29 可观测性实现状态
 
-[`OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md`](OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md)
+[`OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md`](../OBSERVABILITY_AND_DIAGNOSTICS.zh-CN.md)
 的 P0–P3 软件路径已经实现并通过自动验证：Swift canonical state/CRC、结构化
 ring buffer、framed decoder、同 tick State/Render Proof、分类 counters、60 秒会话、
 十槽对账、用户可见输出标注、自动归因和隐私安全支持包均已接通。五个 counter

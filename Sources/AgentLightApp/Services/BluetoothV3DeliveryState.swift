@@ -7,6 +7,9 @@ struct BluetoothV3DeliveryState {
     private(set) var packet: LightingPacketV3?
     private(set) var proofAt: TimeInterval?
     private(set) var sentAt: TimeInterval = 0
+    private var unprovenStateSince: TimeInterval?
+    private var mappingProofAt: TimeInterval?
+    private(set) var revision: UInt16 = 0
     private var sequence: UInt32?
     // Unlike packet proof, link health survives ordinary desired-state changes.
     // Otherwise a stream of updates can postpone recovery forever.
@@ -14,15 +17,24 @@ struct BluetoothV3DeliveryState {
     private var recoveryAttempts = 0
     private struct RecentSend {
         let digest: UInt16
+        let generation: UInt32
         let at: TimeInterval
     }
     private var recentSends: [RecentSend] = []
     mutating func sending(_ packet: LightingPacketV3, at now: TimeInterval) {
+        if self.packet?.generation != packet.generation {
+            mappingProofAt = nil
+            unprovenStateSince = nil
+            revision = 0
+        } else {
+            revision &+= 1
+            if mappingProofAt != nil, unprovenStateSince == nil { unprovenStateSince = now }
+        }
         self.packet = packet
         sentAt = now
         proofAt = nil
         if healthAt == nil { healthAt = now }
-        recentSends.append(RecentSend(digest: AgentWireV3Encoder.digest(packet), at: now))
+        recentSends.append(RecentSend(digest: AgentWireV3Encoder.digest(packet), generation: packet.generation, at: now))
         if recentSends.count > 8 { recentSends.removeFirst(recentSends.count - 8) }
     }
     mutating func acknowledge(_ receipt: AgentDiagnosticCommitReceipt, at now: TimeInterval) -> Bool {
@@ -41,15 +53,24 @@ struct BluetoothV3DeliveryState {
         sequence = receipt.commitSequence
         healthAt = now
         recoveryAttempts = 0
+        if matchesCurrent || recentSends.contains(where: {
+            $0.digest == receipt.stateDigest && $0.generation == packet.generation
+        }) {
+            mappingProofAt = now
+            if !matchesCurrent, unprovenStateSince == nil { unprovenStateSince = sentAt }
+        }
         guard matchesCurrent else { return false }
         proofAt = now
+        unprovenStateSince = nil
         return true
     }
     func needsRecovery(at now: TimeInterval) -> Bool {
-        packet == nil || now - (healthAt ?? sentAt) >= TimeInterval(AgentWireV3Encoder.leaseSeconds)
+        packet == nil || now - (healthAt ?? sentAt) >= TimeInterval(AgentWireV3Encoder.leaseSeconds) ||
+            unprovenStateSince.map { now - $0 >= TimeInterval(AgentWireV3Encoder.leaseSeconds) } == true
     }
     mutating func requireRecovery() {
         proofAt = nil
+        mappingProofAt = nil
         healthAt = -.infinity
     }
     /// Called only at a frame boundary, so recovery never interleaves a frame.
@@ -57,13 +78,20 @@ struct BluetoothV3DeliveryState {
     mutating func takeRecovery(at now: TimeInterval) -> RecoveryAction? {
         guard packet != nil, needsRecovery(at: now) else { return nil }
         proofAt = nil
+        if let healthAt, now - healthAt < TimeInterval(AgentWireV3Encoder.leaseSeconds) {
+            // Heartbeats can prove an old state indefinitely after a lost delta.
+            // Correct state without discarding a healthy binding/session.
+            unprovenStateSince = now
+            return .snapshot
+        }
+        unprovenStateSince = nil
         healthAt = now
         recoveryAttempts += 1
         return recoveryAttempts == 1 ? .snapshot : .renegotiate
     }
     func provenSnapshot(at now: TimeInterval) -> PhysicalAgentKeySnapshot? {
-        guard let packet, let proofAt,
-              now - proofAt < TimeInterval(AgentWireV3Encoder.leaseSeconds) else { return nil }
+        guard let packet, let mappingProofAt,
+              now - mappingProofAt < TimeInterval(AgentWireV3Encoder.leaseSeconds) else { return nil }
         return try? PhysicalAgentKeySnapshot(generation: packet.generation, managedMask: packet.managedMask,
                                             states: packet.states, selectedKey: packet.selectedKey)
     }

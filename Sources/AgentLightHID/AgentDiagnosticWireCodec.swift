@@ -10,6 +10,7 @@ public enum AgentDiagnosticFrameType: UInt8, CaseIterable, Sendable {
     case traceChunk = 6
     /// Reserved for negotiated ten-key BLE input; not a legacy raw usage.
     case agentKeyV3 = 7
+    case physicalProof = 8
 }
 
 public enum AgentDiagnosticRequestKind: UInt8, CaseIterable, Sendable {
@@ -20,6 +21,7 @@ public enum AgentDiagnosticRequestKind: UInt8, CaseIterable, Sendable {
     case end = 4
     case retainExpiredEvent = 5
     case rendererWrongColor = 6
+    case physicalCapture = 7
 }
 
 public enum AgentDiagnosticWireError: Error, Equatable, Sendable {
@@ -90,16 +92,15 @@ public struct AgentDiagnosticHello: Codable, Equatable, Sendable {
     public let firmwareBootId: UInt16
     public let capability: AgentDiagnosticWireCapability
     public let firmwareBuildId: UInt32
-    /// New enhanced firmware advertises the low-latency persistent six-state
-    /// Agent Wire v2 extension in an optional ninth HELLO payload byte. Older
-    /// eight-byte HELLO frames remain fully compatible and report false.
+    /// Historical capability evidence only. Current transports never select V2.
     public let supportsAgentWireV2: Bool
     /// Diagnostics capture/state/render/counter requests are an optional
-    /// firmware surface. Production builds keep the v2 control plane but do
+    /// firmware surface. Production builds keep the V3 control plane but do
     /// not advertise this bit, so the App never sends diagnostic requests to
     /// a diagnostics-off image.
     public let supportsDiagnostics: Bool
     public let supportsAgentWireV3: Bool
+    public let supportsResponsiveV3: Bool
 
     public init(frame: AgentDiagnosticFrame) throws {
         guard frame.type == .hello, frame.payload.count == 8 || frame.payload.count == 9 else {
@@ -118,6 +119,7 @@ public struct AgentDiagnosticHello: Codable, Equatable, Sendable {
             UInt32(frame.payload[6]) << 16 | UInt32(frame.payload[7]) << 24
         supportsAgentWireV2 = frame.payload.count >= 9 && frame.payload[8] & 0x01 != 0
         supportsDiagnostics = frame.payload.count >= 9 && frame.payload[8] & 0x02 != 0
+        supportsResponsiveV3 = frame.payload[0] == 1 && frame.payload.count >= 9 && frame.payload[8] & 0x0C == 0x0C
         supportsAgentWireV3 = frame.payload[0] == 1 && frame.payload.count >= 9 && frame.payload[8] & 0x04 != 0
     }
 }
@@ -496,4 +498,25 @@ public struct AgentDiagnosticFrameDecoder: Sendable {
 
 public enum AgentDiagnosticWireCodec {
     public static let syncSymbols: [UInt8] = [7, 0, 7, 0]
+}
+
+/// Full ten-key authority and a selected key's computed enhancement RGB.
+/// Factory-owned RGB is intentionally unknown, not represented as black.
+public struct PhysicalDiagnosticProof: Sendable {
+    public let packet: LightingPacketV3
+    public let revision: UInt16
+    public let active: Bool
+    public let key: Int
+    public let rgb: [UInt8]?
+    public init(frame: AgentDiagnosticFrame) throws {
+        guard frame.type == .physicalProof, frame.payload.count == 28,
+              frame.payload[22] <= 1, frame.payload[23] < 10, frame.payload[27] <= 1 else {
+            throw AgentDiagnosticWireError.invalidLength(frame.payload.count)
+        }
+        packet = try LightingPacketV3.decode(Array(frame.payload.prefix(20)))
+        revision = UInt16(frame.payload[20]) | UInt16(frame.payload[21]) << 8
+        active = frame.payload[22] == 1
+        key = Int(frame.payload[23])
+        rgb = frame.payload[27] == 1 ? Array(frame.payload[24...26]) : nil
+    }
 }
